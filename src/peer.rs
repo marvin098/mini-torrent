@@ -33,6 +33,22 @@ const BITFIELD: u8 = 5;
 const REQUEST: u8 = 6;
 const PIECE: u8 = 7;
 
+/// Statystyki jednego połączenia (do listy peerów w GUI).
+#[derive(Default)]
+pub struct PeerStat {
+    pub downloaded: AtomicU64,
+    pub uploaded: AtomicU64,
+    /// Ile części ma peer.
+    pub pieces: AtomicU32,
+    pub incoming: AtomicBool,
+    /// Peer nas dławi (nie wysyła).
+    pub choking: AtomicBool,
+    /// Pierwsze bajty peer_id, np. "-qB4650-" (nazwa klienta).
+    pub client: Mutex<String>,
+}
+
+pub type PeerMap = Arc<Mutex<HashMap<SocketAddr, Arc<PeerStat>>>>;
+
 /// Stan wspólny dla wszystkich połączeń jednego torrenta.
 pub struct Shared {
     pub t: Arc<Torrent>,
@@ -51,6 +67,7 @@ pub struct Shared {
     pub have_tx: broadcast::Sender<usize>,
     pub uploaded: Arc<AtomicU64>,
     pub limits: Arc<Limits>,
+    pub peer_map: PeerMap,
 }
 
 impl Shared {
@@ -162,7 +179,7 @@ fn handshake_bytes(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u8> {
     hs
 }
 
-async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<()> {
+async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<String> {
     let mut resp = [0u8; 68];
     timeout(Duration::from_secs(10), stream.read_exact(&mut resp)).await??;
     if resp[0] != 19 || &resp[1..20] != b"BitTorrent protocol" {
@@ -171,7 +188,7 @@ async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<
     if resp[28..48] != info_hash[..] {
         bail!("peer ma inny torrent");
     }
-    Ok(())
+    Ok(client_name(&resp[48..68]))
 }
 
 /// Połączenie wychodzące (my dzwonimy do peera).
@@ -181,18 +198,41 @@ pub async fn connect(addr: SocketAddr, sh: Arc<Shared>) -> Result<()> {
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
-    read_handshake(&mut stream, &sh.t.info_hash).await?;
-    Session::new(stream, sh).run().await
+    let client = read_handshake(&mut stream, &sh.t.info_hash).await?;
+    Session::new(stream, sh, addr, client, false).run().await
 }
 
 /// Połączenie przychodzące (peer znalazł nas przez tracker).
 pub async fn accept(mut stream: TcpStream, sh: Arc<Shared>) -> Result<()> {
     stream.set_nodelay(true)?;
-    read_handshake(&mut stream, &sh.t.info_hash).await?;
+    let addr = stream.peer_addr()?;
+    let client = read_handshake(&mut stream, &sh.t.info_hash).await?;
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
-    Session::new(stream, sh).run().await
+    Session::new(stream, sh, addr, client, true).run().await
+}
+
+/// Nazwa klienta z peer_id w stylu Azureus ("-qB4650-…" → "qB 4650").
+fn client_name(id: &[u8]) -> String {
+    if id.len() >= 8 && id[0] == b'-' && id[7] == b'-' && id[1..7].iter().all(u8::is_ascii_alphanumeric) {
+        let s = String::from_utf8_lossy(&id[1..7]);
+        let name = match &s[..2] {
+            "qB" => "qBittorrent",
+            "UT" => "µTorrent",
+            "TR" => "Transmission",
+            "DE" => "Deluge",
+            "lt" | "LT" => "libtorrent",
+            "BI" => "BiglyBT",
+            "AZ" => "Vuze",
+            "BC" => "BitComet",
+            "MT" => "mini-torrent",
+            other => other,
+        };
+        format!("{name} {}", &s[2..])
+    } else {
+        "?".into()
+    }
 }
 
 // ---------- sesja ----------
@@ -226,10 +266,17 @@ struct Session {
     last_useful: Instant,
     job: Option<Job>,
     out: Vec<u8>, // bufor wiadomości do wysłania
+    addr: SocketAddr,
+    stat: Arc<PeerStat>,
 }
 
 impl Session {
-    fn new(stream: TcpStream, sh: Arc<Shared>) -> Self {
+    fn new(stream: TcpStream, sh: Arc<Shared>, addr: SocketAddr, client: String, incoming: bool) -> Self {
+        let stat = Arc::new(PeerStat::default());
+        *stat.client.lock().unwrap() = client;
+        stat.incoming.store(incoming, Relaxed);
+        stat.choking.store(true, Relaxed);
+        sh.peer_map.lock().unwrap().insert(addr, stat.clone());
         let (rd, wr) = stream.into_split();
         let (tx, msgs) = mpsc::channel(64);
         let reader = tokio::spawn(read_loop(rd, tx, sh.limits.clone()));
@@ -248,6 +295,8 @@ impl Session {
             last_useful: Instant::now(),
             job: None,
             out: Vec::new(),
+            addr,
+            stat,
         }
     }
 
@@ -259,6 +308,11 @@ impl Session {
         for (i, _) in self.peer_has.iter().enumerate().filter(|(_, &h)| h) {
             self.sh.availability[i].fetch_sub(1, Relaxed);
         }
+        let mut map = self.sh.peer_map.lock().unwrap();
+        if map.get(&self.addr).is_some_and(|s| Arc::ptr_eq(s, &self.stat)) {
+            map.remove(&self.addr);
+        }
+        drop(map);
         self.reader.abort();
         result
     }
@@ -373,6 +427,7 @@ impl Session {
         match id {
             CHOKE => {
                 self.peer_choking = true;
+                self.stat.choking.store(true, Relaxed);
                 self.choked_since = Some(Instant::now());
                 // Po choke peer zapomina nasze żądania — wyślemy je ponownie po unchoke.
                 if let Some(job) = &mut self.job {
@@ -383,6 +438,7 @@ impl Session {
             }
             UNCHOKE => {
                 self.peer_choking = false;
+                self.stat.choking.store(false, Relaxed);
                 self.choked_since = None;
             }
             INTERESTED => {
@@ -398,6 +454,7 @@ impl Session {
                 if let Some(slot) = self.peer_has.get_mut(i) {
                     if !*slot {
                         self.sh.availability[i].fetch_add(1, Relaxed);
+                        self.stat.pieces.fetch_add(1, Relaxed);
                     }
                     *slot = true;
                     if !self.am_interested
@@ -421,6 +478,8 @@ impl Session {
                     };
                     *slot = has;
                 }
+                let count = self.peer_has.iter().filter(|&&h| h).count();
+                self.stat.pieces.store(count as u32, Relaxed);
                 self.update_interest();
             }
             REQUEST if payload.len() >= 12 => self.serve_request(&payload).await?,
@@ -459,6 +518,7 @@ impl Session {
         self.queue_msg(PIECE, &msg);
         self.flush().await?;
         self.sh.uploaded.fetch_add(len as u64, Relaxed);
+        self.stat.uploaded.fetch_add(len as u64, Relaxed);
         self.last_useful = Instant::now();
         Ok(())
     }
@@ -481,6 +541,7 @@ impl Session {
         job.buf[begin..begin + data.len()].copy_from_slice(data);
         job.blocks[bi] = Block::Done;
         job.received += 1;
+        self.stat.downloaded.fetch_add(data.len() as u64, Relaxed);
         job.last_progress = Instant::now();
         self.last_useful = Instant::now();
 

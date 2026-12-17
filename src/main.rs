@@ -15,8 +15,9 @@ mod tracker;
 use eframe::egui::{self, Color32, RichText, Stroke};
 use engine::{State, Stats};
 use peer::Limits;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -61,6 +62,10 @@ struct Download {
     down_history: VecDeque<f64>, // B/s, próbka co sekundę
     up_history: VecDeque<f64>,
     last_sample: (Instant, u64, u64),
+    /// Czeka w kolejce na wolne miejsce (limit aktywnych pobierań).
+    queued: bool,
+    /// Prędkości peerów: adres → (pobrane, wysłane, ⬇ B/s, ⬆ B/s).
+    peer_rates: HashMap<SocketAddr, (u64, u64, f64, f64)>,
 }
 
 impl Download {
@@ -73,6 +78,8 @@ impl Download {
             down_history: VecDeque::new(),
             up_history: VecDeque::new(),
             last_sample: (Instant::now(), 0, 0),
+            queued: false,
+            peer_rates: HashMap::new(),
         }
     }
 }
@@ -95,6 +102,8 @@ struct App {
     limits: Arc<Limits>,
     upload_limit_mb: f64,
     download_limit_mb: f64,
+    /// Ile torrentów może pobierać naraz (0 = bez limitu); seedowanie się nie liczy.
+    max_active: usize,
     saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
@@ -106,6 +115,7 @@ enum Action {
     Remove(usize),
     Resume(usize),
     PickFiles(usize),
+    Unqueue(usize),
 }
 
 /// Okno wyboru plików: dla nowego torrenta (przed startem) albo dla istniejącego.
@@ -133,6 +143,7 @@ impl App {
             limits: Arc::new(Limits::default()),
             upload_limit_mb: 0.0,
             download_limit_mb: 0.0,
+            max_active: 3,
             saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
@@ -147,10 +158,11 @@ impl App {
 
     fn settings_text(&self) -> String {
         format!(
-            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nsteady_refresh={}\n",
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nsteady_refresh={}\n",
             self.out_dir.display(),
             self.upload_limit_mb,
             self.download_limit_mb,
+            self.max_active,
             self.steady_refresh
         )
     }
@@ -165,6 +177,7 @@ impl App {
                     "out_dir" if Path::new(v).is_dir() => self.out_dir = PathBuf::from(v),
                     "upload_limit_mb" => self.upload_limit_mb = v.parse().unwrap_or(0.0),
                     "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
+                    "max_active" => self.max_active = v.parse().unwrap_or(3),
                     "steady_refresh" => self.steady_refresh = v != "false",
                     _ => {}
                 }
@@ -233,12 +246,17 @@ impl App {
         }
         // Kopia .torrent w danych aplikacji — żeby po restarcie wszystko wróciło samo.
         let _ = fs::create_dir_all(torrents_dir()).and_then(|_| fs::write(saved_torrent(&t.info_hash), data));
-        let stats = if start {
+        let idle = engine::idle(&t, &out_dir, &wanted);
+        let finished = idle.state() == State::Stopped; // seedowanie nie czeka w kolejce
+        let queue = start && !finished && self.queue_full();
+        let stats = if start && !queue {
             self.spawn(&t, &out_dir, &wanted)
         } else {
-            engine::idle(&t, &out_dir, &wanted)
+            idle
         };
-        self.downloads.insert(0, Download::new(t, out_dir, wanted, stats));
+        let mut d = Download::new(t, out_dir, wanted, stats);
+        d.queued = queue;
+        self.downloads.insert(0, d);
         self.save_session();
     }
 
@@ -251,6 +269,36 @@ impl App {
             self.limits.clone(),
             move || ctx.request_repaint(),
         )
+    }
+
+    fn active_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|d| {
+                !d.stats.stop.load(Relaxed)
+                    && matches!(
+                        d.stats.state(),
+                        State::Checking | State::Connecting | State::Downloading
+                    )
+            })
+            .count()
+    }
+
+    fn queue_full(&self) -> bool {
+        self.max_active > 0 && self.active_count() >= self.max_active
+    }
+
+    /// Uruchamia torrenty z kolejki, gdy zwolni się miejsce (najstarsze najpierw).
+    fn run_queue(&mut self) {
+        if self.closing.is_some() {
+            return;
+        }
+        while !self.queue_full() {
+            let Some(i) = self.downloads.iter().rposition(|d| d.queued) else {
+                break;
+            };
+            self.resume(i);
+        }
     }
 
     fn resume(&mut self, i: usize) {
@@ -271,6 +319,7 @@ impl App {
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -340,7 +389,7 @@ impl App {
     fn save_session(&self) {
         let mut out = String::new();
         for d in self.downloads.iter().rev() {
-            let running = d.stats.state().is_running() && !d.stats.stop.load(Relaxed);
+            let running = d.queued || (d.stats.state().is_running() && !d.stats.stop.load(Relaxed));
             let wanted: String = d.wanted.iter().map(|&w| if w { '1' } else { '0' }).collect();
             out += &format!(
                 "{}\t{}\t{}\t{}\n",
@@ -396,6 +445,23 @@ impl App {
                     }
                 }
             }
+            let secs = elapsed.as_secs_f64();
+            let peers = d.stats.peer_map.lock().unwrap();
+            let old = std::mem::take(&mut d.peer_rates);
+            for (addr, st) in peers.iter() {
+                let (pd, pu) = (st.downloaded.load(Relaxed), st.uploaded.load(Relaxed));
+                let (od, ou) = old.get(addr).map_or((pd, pu), |o| (o.0, o.1));
+                d.peer_rates.insert(
+                    *addr,
+                    (
+                        pd,
+                        pu,
+                        pd.saturating_sub(od) as f64 / secs,
+                        pu.saturating_sub(ou) as f64 / secs,
+                    ),
+                );
+            }
+            drop(peers);
             d.last_sample = (Instant::now(), down, up);
         }
     }
@@ -453,6 +519,7 @@ impl eframe::App for App {
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         self.sample_speeds();
+        self.run_queue();
         self.update_keep_awake();
         self.limits
             .up
@@ -496,7 +563,7 @@ impl eframe::App for App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Limit pobierania:");
                 limit_field(ui, &mut self.download_limit_mb)
                     .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
@@ -504,6 +571,14 @@ impl eframe::App for App {
                 limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
                     "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
                 );
+                ui.separator();
+                ui.label("Naraz:");
+                ui.add(
+                    egui::DragValue::new(&mut self.max_active)
+                        .range(0..=50)
+                        .custom_formatter(|v, _| if v < 1.0 { "∞".into() } else { format!("{v:.0}") }),
+                )
+                .on_hover_text("Ile torrentów pobiera jednocześnie; reszta czeka w kolejce. 0 = bez limitu.");
                 ui.separator();
                 ui.checkbox(&mut self.steady_refresh, "Stałe odświeżanie")
                     .on_hover_text(
@@ -534,6 +609,10 @@ impl eframe::App for App {
         match action {
             Some(Action::Remove(i)) => self.remove(i),
             Some(Action::Resume(i)) => self.resume(i),
+            Some(Action::Unqueue(i)) => {
+                self.downloads[i].queued = false;
+                self.save_session();
+            }
             Some(Action::PickFiles(i)) => {
                 let d = &self.downloads[i];
                 let mut wanted = d.wanted.clone();
@@ -643,13 +722,18 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                         {
                             action = Some(Action::Remove(i));
                         }
-                        let label = if state == State::Stopped {
+                        let label = if d.queued {
+                            "▶ Start teraz"
+                        } else if state == State::Stopped {
                             "▶ Seeduj"
                         } else {
                             "▶ Wznów"
                         };
                         if ui.button(label).clicked() {
                             action = Some(Action::Resume(i));
+                        }
+                        if d.queued && ui.button("✕ Z kolejki").clicked() {
+                            action = Some(Action::Unqueue(i));
                         }
                     }
                     if multi
@@ -698,6 +782,7 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
             let peers = d.stats.peers.load(Relaxed);
             let up_part = format!("⬆ {}/s · wysłano {}", human(up as u64), human(uploaded));
             let status = match &state {
+                _ if d.queued => "⏳ W kolejce: ruszy, gdy skończy się któreś z pobierań.".into(),
                 State::Checking => {
                     "Sprawdzam, co już jest pobrane (pierwsze wznowienie trwa chwilę)…".to_string()
                 }
@@ -741,8 +826,99 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
             if !d.down_history.is_empty() && state.is_running() {
                 speed_chart(ui, &d.down_history, &d.up_history);
             }
+            egui::CollapsingHeader::new("Szczegóły")
+                .id_salt(t.info_hash)
+                .show(ui, |ui| details(ui, d, state.is_running()));
         });
     action
+}
+
+/// Mapa części i lista peerów.
+fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
+    let t = &d.torrent;
+    ui.label(format!(
+        "{} części po {} · plików: {} · trackerów: {}",
+        t.pieces.len(),
+        human(t.piece_length),
+        t.files.iter().filter(|f| !f.pad).count(),
+        t.trackers.len()
+    ));
+    piece_map(ui, &d.stats.have_map.lock().unwrap());
+    if !running {
+        return;
+    }
+    let peers = d.stats.peer_map.lock().unwrap();
+    if peers.is_empty() {
+        ui.weak("Brak połączonych peerów.");
+        return;
+    }
+    let mut rows: Vec<_> = peers.iter().collect();
+    let rate = |a: &SocketAddr| d.peer_rates.get(a).map_or((0.0, 0.0), |r| (r.2, r.3));
+    rows.sort_by(|a, b| {
+        let (ra, rb) = (rate(a.0), rate(b.0));
+        (rb.0 + rb.1).total_cmp(&(ra.0 + ra.1))
+    });
+    let n = t.pieces.len().max(1) as f32;
+    egui::ScrollArea::vertical()
+        .id_salt(("peers", t.info_hash))
+        .max_height(180.0)
+        .show(ui, |ui| {
+            egui::Grid::new(("peer_grid", t.info_hash))
+                .striped(true)
+                .num_columns(6)
+                .show(ui, |ui| {
+                    for h in ["Adres", "Klient", "Ma", "⬇", "⬆", ""] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for (addr, st) in rows {
+                        let (dr, ur) = rate(addr);
+                        ui.monospace(addr.to_string());
+                        ui.label(st.client.lock().unwrap().as_str());
+                        ui.label(format!("{:.0}%", st.pieces.load(Relaxed) as f32 / n * 100.0));
+                        ui.label(format!("{}/s", human(dr as u64)));
+                        ui.label(format!("{}/s", human(ur as u64)));
+                        let mut flags = Vec::new();
+                        if st.incoming.load(Relaxed) {
+                            flags.push("przych.");
+                        }
+                        if st.choking.load(Relaxed) {
+                            flags.push("dławi");
+                        }
+                        ui.weak(flags.join(", "));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// Pasek z kolorem każdego fragmentu: im więcej pobranych części w fragmencie, tym jaśniej.
+fn piece_map(ui: &mut egui::Ui, have: &[bool]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    if have.is_empty() {
+        return;
+    }
+    let cols = (rect.width() as usize).clamp(1, have.len());
+    let w = rect.width() / cols as f32;
+    for c in 0..cols {
+        let (a, b) = (
+            c * have.len() / cols,
+            ((c + 1) * have.len() / cols).max(c * have.len() / cols + 1),
+        );
+        let got = have[a..b].iter().filter(|&&h| h).count();
+        if got == 0 {
+            continue;
+        }
+        let f = got as f32 / (b - a) as f32;
+        let x = rect.left() + c as f32 * w;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w + 0.5, rect.bottom())),
+            0.0,
+            ACCENT.gamma_multiply(0.35 + 0.65 * f),
+        );
+    }
 }
 
 /// Wykres prędkości z ostatniej minuty: pobieranie (rdzawy) i wysyłanie (niebieski).

@@ -1,7 +1,7 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::peer::{self, Limits, Shared};
+use crate::peer::{self, Limits, PeerMap, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker::{self, Event};
@@ -58,6 +58,10 @@ pub struct Stats {
     pub listen_port: AtomicUsize,
     pub stop: AtomicBool,
     pub download_secs: Mutex<Option<f64>>,
+    /// Połączeni peery (do listy w GUI).
+    pub peer_map: PeerMap,
+    /// Które części mamy (do mapy części w GUI).
+    pub have_map: Mutex<Vec<bool>>,
     state: Mutex<State>,
 }
 
@@ -88,6 +92,8 @@ fn new_stats(state: State) -> Arc<Stats> {
         listen_port: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         download_secs: Mutex::new(None),
+        peer_map: Arc::default(),
+        have_map: Mutex::new(Vec::new()),
         state: Mutex::new(state),
     })
 }
@@ -108,6 +114,7 @@ pub fn idle(t: &Torrent, out_dir: &Path, wanted_files: &[bool]) -> Arc<Stats> {
     });
     stats.done_pieces.store(done, Relaxed);
     store_wanted(&stats, t, &sel.pieces);
+    *stats.have_map.lock().unwrap() = have;
     stats
 }
 
@@ -142,6 +149,7 @@ pub fn start(
                 r
             });
         s.peers.store(0, Relaxed);
+        s.peer_map.lock().unwrap().clear();
         s.set_state(match result {
             Ok(Outcome::Paused) => State::Paused,
             Ok(Outcome::Stopped) => State::Stopped,
@@ -207,6 +215,7 @@ async fn run(
         }
     }
     stats.done_pieces.store(done_count, Relaxed);
+    *stats.have_map.lock().unwrap() = have.clone();
     let complete = done_count == target;
     stats.set_state(if complete {
         State::Seeding
@@ -234,6 +243,7 @@ async fn run(
         have_tx,
         uploaded: stats.uploaded.clone(),
         limits,
+        peer_map: stats.peer_map.clone(),
     });
 
     // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
@@ -304,6 +314,7 @@ async fn run(
                 let idx = res?;
                 writing.remove(&idx);
                 sh.have[idx].store(true, Relaxed);
+                stats.have_map.lock().unwrap()[idx] = true;
                 let _ = sh.have_tx.send(idx);
                 done_count += wanted[idx] as usize;
                 dirty = true;
