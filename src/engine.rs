@@ -177,8 +177,7 @@ async fn run(
 
     let (piece_tx, mut piece_rx) = mpsc::channel::<(usize, Vec<u8>)>(16);
     // Zapis na dysk w osobnym wątku, żeby wolny dysk (HDD) nie blokował obsługi sieci.
-    let (write_tx, written_rx) = spawn_writer(storage.clone());
-    let mut written_rx = written_rx;
+    let (write_tx, mut written_rx) = spawn_writer(storage.clone());
     let mut writing: HashSet<usize> = HashSet::new();
     let (peers_tx, mut peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
     let (have_tx, _) = broadcast::channel(1024);
