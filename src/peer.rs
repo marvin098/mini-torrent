@@ -20,11 +20,19 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 const BLOCK_SIZE: u32 = 16 * 1024;
-const PIPELINE: usize = 16; // ile żądań bloków naraz "w locie"
+/// Ile żądań bloków trzymamy „w locie” u jednego peera. Kolejka rośnie z prędkością peera
+/// (tyle, ile przyśle przez `QUEUE_SECS`), żeby szybkie łącza z dużym opóźnieniem nie czekały.
+const PIPELINE_MIN: usize = 16;
+const PIPELINE_MAX: usize = 256; // 4 MB w drodze
+const QUEUE_SECS: f64 = 3.0;
+/// Ile części naraz może pobierać jedna sesja (następną zaczynamy, zanim skończy się bieżąca).
+const MAX_JOBS: usize = 4;
+/// Ile żądań peera czeka u nas na wysłanie; reszta jest odrzucana.
+const MAX_UPLOAD_QUEUE: usize = 256;
 const MAX_MSG: usize = 2 * 1024 * 1024;
 const MAX_REQUEST: u32 = 128 * 1024;
-const CHOKE_PATIENCE: Duration = Duration::from_secs(60); // tyle czekamy na odblokowanie
-const STALL_TIMEOUT: Duration = Duration::from_secs(60); // brak postępu w części
+const CHOKE_PATIENCE: Duration = Duration::from_secs(30); // tyle czekamy na odblokowanie
+const STALL_TIMEOUT: Duration = Duration::from_secs(60); // brak żadnego bloku mimo żądań
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180); // nikt od nikogo nic nie chce
 
 const CHOKE: u8 = 0;
@@ -35,6 +43,7 @@ const HAVE: u8 = 4;
 const BITFIELD: u8 = 5;
 const REQUEST: u8 = 6;
 const PIECE: u8 = 7;
+const CANCEL: u8 = 8;
 const EXTENDED: u8 = 20; // BEP 10
 
 /// Nasze numery wiadomości rozszerzeń (ogłaszane w extended handshake).
@@ -54,6 +63,10 @@ pub struct PeerStat {
     pub encrypted: AtomicBool,
     /// Peer nas dławi (nie wysyła).
     pub choking: AtomicBool,
+    /// Peer chce od nas danych (do wyboru, komu wysyłamy).
+    pub interested: AtomicBool,
+    /// Decyzja silnika (choker): wolno temu peerowi wysyłać.
+    pub upload_slot: AtomicBool,
     /// Pierwsze bajty peer_id, np. "-qB4650-" (nazwa klienta).
     pub client: Mutex<String>,
 }
@@ -77,6 +90,8 @@ pub struct Shared {
     pub piece_tx: mpsc::Sender<(usize, Vec<u8>)>,
     pub have_tx: broadcast::Sender<usize>,
     pub uploaded: Arc<AtomicU64>,
+    /// Bajty odebrane w blokach (do prędkości; liczone od razu, nie po całej części).
+    pub downloaded: Arc<AtomicU64>,
     pub limits: Arc<Limits>,
     pub peer_map: PeerMap,
     /// Nowi peery z PEX trafiają do puli silnika.
@@ -87,7 +102,8 @@ impl Shared {
     /// Wybiera część do pobrania od peera: najpierw z kolejki (najrzadszą wśród peerów,
     /// przy remisie tę bliżej początku), a gdy kolejka pusta
     /// (końcówka pobierania) — część, którą ktoś inny już pobiera, żeby nie czekać na najwolniejszego.
-    fn take_piece(&self, peer_has: &[bool], not: Option<usize>) -> Option<usize> {
+    /// `busy` to części, które ta sesja już pobiera (w końcówce nie bierzemy ich drugi raz).
+    fn take_piece(&self, peer_has: &[bool], busy: &[usize]) -> Option<usize> {
         let picked = {
             let mut q = self.queue.lock().unwrap();
             q.retain(|&i| !self.have[i].load(Relaxed));
@@ -105,7 +121,9 @@ impl Shared {
             }
             fl.keys()
                 .copied()
-                .filter(|&i| peer_has[i] && Some(i) != not && !self.have[i].load(Relaxed) && self.wanted[i])
+                .filter(|&i| {
+                    peer_has[i] && !busy.contains(&i) && !self.have[i].load(Relaxed) && self.wanted[i]
+                })
                 .min_by_key(|i| fl[i])
         })?;
         *fl.entry(idx).or_insert(0) += 1;
@@ -300,8 +318,24 @@ struct Job {
     buf: Vec<u8>,
     blocks: Vec<Block>,
     received: usize,
-    last_progress: Instant,
 }
+
+impl Job {
+    fn new(index: usize, len: u32) -> Self {
+        Job {
+            index,
+            buf: vec![0; len as usize],
+            blocks: vec![Block::Missing; len.div_ceil(BLOCK_SIZE) as usize],
+            received: 0,
+        }
+    }
+    fn requested(&self) -> usize {
+        self.blocks.iter().filter(|&&b| b == Block::Requested).count()
+    }
+}
+
+/// Żądanie bloku od peera, które czeka na wysłanie: (część, początek, długość).
+type UploadReq = (u32, u32, u32);
 
 struct Session {
     sh: Arc<Shared>,
@@ -315,7 +349,18 @@ struct Session {
     am_interested: bool,
     choked_since: Option<Instant>,
     last_useful: Instant,
-    job: Option<Job>,
+    jobs: Vec<Job>,
+    /// Ostatni odebrany blok (albo moment, od którego czekamy na odpowiedź).
+    last_block: Instant,
+    /// Docelowa liczba żądań w locie (rośnie z prędkością peera).
+    pipeline: usize,
+    /// Do mierzenia prędkości peera co sekundę.
+    rate_mark: (Instant, u64),
+    /// Żądania peera czekające na wysłanie; dane czytamy z dysku poza pętlą sesji.
+    uploads: VecDeque<UploadReq>,
+    upload_busy: bool,
+    up_tx: mpsc::Sender<Result<(UploadReq, Vec<u8>)>>,
+    up_rx: mpsc::Receiver<Result<(UploadReq, Vec<u8>)>>,
     out: Vec<u8>, // bufor wiadomości do wysłania
     addr: SocketAddr,
     stat: Arc<PeerStat>,
@@ -347,6 +392,7 @@ impl Session {
         let (tx, msgs) = mpsc::channel(64);
         let reader = tokio::spawn(read_loop(rd, tx, sh.limits.clone()));
         let n = sh.t.pieces.len();
+        let (up_tx, up_rx) = mpsc::channel(1);
         Session {
             sh,
             wr,
@@ -359,7 +405,14 @@ impl Session {
             am_interested: false,
             choked_since: Some(Instant::now()),
             last_useful: Instant::now(),
-            job: None,
+            jobs: Vec::new(),
+            last_block: Instant::now(),
+            pipeline: PIPELINE_MIN,
+            rate_mark: (Instant::now(), 0),
+            uploads: VecDeque::new(),
+            upload_busy: false,
+            up_tx,
+            up_rx,
             out: Vec::new(),
             addr,
             stat,
@@ -373,7 +426,7 @@ impl Session {
 
     async fn run(mut self) -> Result<()> {
         let result = self.main_loop().await;
-        if let Some(job) = self.job.take() {
+        for job in std::mem::take(&mut self.jobs) {
             self.sh.release_piece(job.index);
         }
         for (i, _) in self.peer_has.iter().enumerate().filter(|(_, &h)| h) {
@@ -421,6 +474,7 @@ impl Session {
 
         loop {
             self.fill_pipeline();
+            self.start_upload();
             self.flush().await?;
 
             tokio::select! {
@@ -433,9 +487,24 @@ impl Session {
                         if !self.peer_has[i] {
                             self.queue_msg(HAVE, &(i as u32).to_be_bytes());
                         }
+                        // Końcówka: ktoś inny skończył część, którą też pobieramy — anulujemy.
+                        self.drop_job(i);
                     }
                 }
+                Some(res) = self.up_rx.recv() => {
+                    self.upload_busy = false;
+                    let (req, msg) = res?;
+                    if !self.am_choking {
+                        self.queue_msg(PIECE, &msg);
+                        self.sh.uploaded.fetch_add(req.2 as u64, Relaxed);
+                        self.stat.uploaded.fetch_add(req.2 as u64, Relaxed);
+                        self.last_useful = Instant::now();
+                    }
+                    self.start_upload();
+                }
                 _ = tick.tick() => {
+                    self.update_choke();
+                    self.update_pipeline();
                     self.update_interest();
                     self.check_timeouts()?;
                     if self.peer_pex.is_some() && self.last_pex.elapsed() > PEX_EVERY {
@@ -463,45 +532,128 @@ impl Session {
         }
     }
 
+    /// Dobiera żądania do `pipeline` bloków w locie. Gdy w bieżących częściach nie ma już czego
+    /// żądać, bierze następną część (do `MAX_JOBS`), żeby kolejka u peera nie wysychała.
     fn fill_pipeline(&mut self) {
         if self.peer_choking || !self.am_interested {
             return;
         }
-        if self.job.is_none() {
-            if let Some(index) = self.sh.take_piece(&self.peer_has, None) {
-                let len = self.sh.t.piece_len(index);
-                self.job = Some(Job {
-                    index,
-                    buf: vec![0; len as usize],
-                    blocks: vec![Block::Missing; len.div_ceil(BLOCK_SIZE) as usize],
-                    received: 0,
-                    last_progress: Instant::now(),
-                });
-            }
+        let mut in_flight: usize = self.jobs.iter().map(Job::requested).sum();
+        if in_flight == 0 {
+            self.last_block = Instant::now(); // zaczynamy czekać od teraz
         }
-        let Some(job) = &mut self.job else { return };
-        let len = job.buf.len() as u32;
-        let mut in_flight = job.blocks.iter().filter(|&&b| b == Block::Requested).count();
         let mut reqs = Vec::new();
-        for (bi, b) in job.blocks.iter_mut().enumerate() {
-            if in_flight >= PIPELINE {
-                break;
-            }
-            if *b == Block::Missing {
-                let begin = bi as u32 * BLOCK_SIZE;
-                let size = BLOCK_SIZE.min(len - begin);
-                let mut p = Vec::with_capacity(12);
-                p.extend((job.index as u32).to_be_bytes());
-                p.extend(begin.to_be_bytes());
-                p.extend(size.to_be_bytes());
-                reqs.push(p);
-                *b = Block::Requested;
-                in_flight += 1;
+        while in_flight < self.pipeline {
+            let ji = match self.jobs.iter().position(|j| j.blocks.contains(&Block::Missing)) {
+                Some(ji) => ji,
+                None => {
+                    if self.jobs.len() >= MAX_JOBS {
+                        break;
+                    }
+                    let busy: Vec<usize> = self.jobs.iter().map(|j| j.index).collect();
+                    let Some(index) = self.sh.take_piece(&self.peer_has, &busy) else {
+                        break;
+                    };
+                    self.jobs.push(Job::new(index, self.sh.t.piece_len(index)));
+                    self.jobs.len() - 1
+                }
+            };
+            let job = &mut self.jobs[ji];
+            let len = job.buf.len() as u32;
+            for (bi, b) in job.blocks.iter_mut().enumerate() {
+                if in_flight >= self.pipeline {
+                    break;
+                }
+                if *b == Block::Missing {
+                    let begin = bi as u32 * BLOCK_SIZE;
+                    reqs.push((job.index as u32, begin, BLOCK_SIZE.min(len - begin)));
+                    *b = Block::Requested;
+                    in_flight += 1;
+                }
             }
         }
-        for p in reqs {
-            self.queue_msg(REQUEST, &p);
+        for r in reqs {
+            self.queue_msg(REQUEST, &req_payload(r));
         }
+    }
+
+    /// Długość kolejki żądań z prędkości peera z ostatniej sekundy.
+    fn update_pipeline(&mut self) {
+        let now = Instant::now();
+        let total = self.stat.downloaded.load(Relaxed);
+        let secs = now.duration_since(self.rate_mark.0).as_secs_f64().max(0.001);
+        let rate = total.saturating_sub(self.rate_mark.1) as f64 / secs;
+        self.rate_mark = (now, total);
+        let want = (rate * QUEUE_SECS / BLOCK_SIZE as f64) as usize;
+        // Rośniemy od razu, maleje powoli (prędkość z jednej sekundy mocno skacze).
+        self.pipeline = if want >= self.pipeline {
+            want
+        } else {
+            self.pipeline - (self.pipeline - want) / 8
+        }
+        .clamp(PIPELINE_MIN, PIPELINE_MAX);
+    }
+
+    /// Wykonuje decyzję silnika (chokera): komu wysyłamy dane.
+    fn update_choke(&mut self) {
+        let allow = self.stat.upload_slot.load(Relaxed) && self.peer_interested;
+        if allow && self.am_choking {
+            self.am_choking = false;
+            self.queue_msg(UNCHOKE, &[]);
+        } else if !allow && !self.am_choking {
+            self.am_choking = true;
+            self.uploads.clear(); // po choke peer i tak zapomina swoje żądania
+            self.queue_msg(CHOKE, &[]);
+        }
+    }
+
+    /// Porzuca pobieranie części (np. ktoś inny ją skończył) i anuluje wysłane żądania.
+    fn drop_job(&mut self, index: usize) {
+        let Some(ji) = self.jobs.iter().position(|j| j.index == index) else {
+            return;
+        };
+        let job = self.jobs.swap_remove(ji);
+        let len = job.buf.len() as u32;
+        for (bi, _) in job
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b == Block::Requested)
+        {
+            let begin = bi as u32 * BLOCK_SIZE;
+            let r = (index as u32, begin, BLOCK_SIZE.min(len - begin));
+            self.queue_msg(CANCEL, &req_payload(r));
+        }
+        self.sh.release_piece(index);
+    }
+
+    /// Zaczyna przygotowywać następny blok do wysłania (limit + odczyt z dysku w tle).
+    fn start_upload(&mut self) {
+        if self.upload_busy || self.am_choking {
+            return;
+        }
+        let Some(req) = self.uploads.pop_front() else {
+            return;
+        };
+        self.upload_busy = true;
+        let (sh, tx) = (self.sh.clone(), self.up_tx.clone());
+        tokio::spawn(async move {
+            sh.limits.up.acquire(req.2 as usize).await;
+            let st = sh.storage.clone();
+            let offset = req.0 as u64 * sh.t.piece_length + req.1 as u64;
+            let res = tokio::task::spawn_blocking(move || -> Result<(UploadReq, Vec<u8>)> {
+                let mut msg = Vec::with_capacity(8 + req.2 as usize);
+                msg.extend(req.0.to_be_bytes());
+                msg.extend(req.1.to_be_bytes());
+                msg.resize(8 + req.2 as usize, 0);
+                st.read_at(offset, &mut msg[8..])?;
+                Ok((req, msg))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+            let _ = tx.send(res).await;
+        });
     }
 
     async fn handle(&mut self, id: u8, payload: Vec<u8>) -> Result<()> {
@@ -511,7 +663,7 @@ impl Session {
                 self.stat.choking.store(true, Relaxed);
                 self.choked_since = Some(Instant::now());
                 // Po choke peer zapomina nasze żądania — wyślemy je ponownie po unchoke.
-                if let Some(job) = &mut self.job {
+                for job in &mut self.jobs {
                     for b in job.blocks.iter_mut().filter(|b| **b == Block::Requested) {
                         *b = Block::Missing;
                     }
@@ -521,15 +673,23 @@ impl Session {
                 self.peer_choking = false;
                 self.stat.choking.store(false, Relaxed);
                 self.choked_since = None;
+                self.last_block = Instant::now();
             }
+            // Komu wysyłamy, decyduje choker w silniku (kilka slotów + jeden „na próbę”).
             INTERESTED => {
                 self.peer_interested = true;
-                if self.am_choking {
-                    self.am_choking = false;
-                    self.queue_msg(UNCHOKE, &[]);
-                }
+                self.stat.interested.store(true, Relaxed);
+                self.update_choke();
             }
-            NOT_INTERESTED => self.peer_interested = false,
+            NOT_INTERESTED => {
+                self.peer_interested = false;
+                self.stat.interested.store(false, Relaxed);
+                self.update_choke();
+            }
+            CANCEL if payload.len() >= 12 => {
+                let r = parse_req(&payload)?;
+                self.uploads.retain(|&q| q != r);
+            }
             HAVE if payload.len() >= 4 => {
                 let i = u32::from_be_bytes(payload[..4].try_into()?) as usize;
                 if let Some(slot) = self.peer_has.get_mut(i) {
@@ -563,7 +723,7 @@ impl Session {
                 self.stat.pieces.store(count as u32, Relaxed);
                 self.update_interest();
             }
-            REQUEST if payload.len() >= 12 => self.serve_request(&payload).await?,
+            REQUEST if payload.len() >= 12 => self.on_request(&payload)?,
             PIECE if payload.len() >= 8 => self.on_block(&payload).await?,
             EXTENDED if !payload.is_empty() => self.on_extended(payload[0], &payload[1..]),
             _ => {}
@@ -720,14 +880,14 @@ impl Session {
         self.queue_msg(EXTENDED, &payload);
     }
 
-    /// Seedowanie: wysyłamy peerowi blok, o który prosi.
-    async fn serve_request(&mut self, p: &[u8]) -> Result<()> {
+    /// Seedowanie: peer prosi o blok. Żądanie trafia do kolejki, a dane czytamy w tle
+    /// (`start_upload`), żeby limit wysyłania i dysk nie wstrzymywały pobierania od tego peera.
+    fn on_request(&mut self, p: &[u8]) -> Result<()> {
         if self.am_choking {
             return Ok(());
         }
-        let index = u32::from_be_bytes(p[0..4].try_into()?) as usize;
-        let begin = u32::from_be_bytes(p[4..8].try_into()?);
-        let len = u32::from_be_bytes(p[8..12].try_into()?);
+        let r @ (index, begin, len) = parse_req(p)?;
+        let index = index as usize;
         if index >= self.sh.t.pieces.len()
             || !self.sh.have[index].load(Relaxed)
             || len == 0
@@ -735,22 +895,11 @@ impl Session {
             || begin
                 .checked_add(len)
                 .is_none_or(|end| end > self.sh.t.piece_len(index))
+            || self.uploads.len() >= MAX_UPLOAD_QUEUE
         {
             return Ok(()); // nieprawidłowe albo czegoś nie mamy — ignorujemy
         }
-        self.flush().await?;
-        self.sh.limits.up.acquire(len as usize).await;
-        let mut msg = Vec::with_capacity(8 + len as usize);
-        msg.extend((index as u32).to_be_bytes());
-        msg.extend(begin.to_be_bytes());
-        msg.resize(8 + len as usize, 0);
-        let offset = index as u64 * self.sh.t.piece_length + begin as u64;
-        self.sh.storage.read_at(offset, &mut msg[8..])?;
-        self.queue_msg(PIECE, &msg);
-        self.flush().await?;
-        self.sh.uploaded.fetch_add(len as u64, Relaxed);
-        self.stat.uploaded.fetch_add(len as u64, Relaxed);
-        self.last_useful = Instant::now();
+        self.uploads.push_back(r);
         Ok(())
     }
 
@@ -758,11 +907,12 @@ impl Session {
         let index = u32::from_be_bytes(p[0..4].try_into()?) as usize;
         let begin = u32::from_be_bytes(p[4..8].try_into()?) as usize;
         let data = &p[8..];
-        let Some(job) = &mut self.job else { return Ok(()) };
-        if job.index != index
-            || !begin.is_multiple_of(BLOCK_SIZE as usize)
-            || begin + data.len() > job.buf.len()
-        {
+        let Some(ji) = self.jobs.iter().position(|j| j.index == index) else {
+            return Ok(());
+        };
+        let job = &mut self.jobs[ji];
+        let expected = (BLOCK_SIZE as usize).min(job.buf.len().saturating_sub(begin));
+        if !begin.is_multiple_of(BLOCK_SIZE as usize) || begin >= job.buf.len() || data.len() != expected {
             return Ok(());
         }
         let bi = begin / BLOCK_SIZE as usize;
@@ -773,11 +923,12 @@ impl Session {
         job.blocks[bi] = Block::Done;
         job.received += 1;
         self.stat.downloaded.fetch_add(data.len() as u64, Relaxed);
-        job.last_progress = Instant::now();
+        self.sh.downloaded.fetch_add(data.len() as u64, Relaxed);
+        self.last_block = Instant::now();
         self.last_useful = Instant::now();
 
         if job.received == job.blocks.len() {
-            let job = self.job.take().unwrap();
+            let job = self.jobs.swap_remove(ji);
             let ok = Sha1::digest(&job.buf)[..] == self.sh.t.pieces[job.index];
             if ok {
                 self.sh.piece_tx.send((job.index, job.buf)).await.ok();
@@ -791,18 +942,19 @@ impl Session {
     }
 
     fn check_timeouts(&mut self) -> Result<()> {
-        // Zdławieni za długo — oddajemy część innym, ale nie zrywamy połączenia.
-        if let (Some(since), Some(job)) = (self.choked_since, &self.job) {
-            if since.elapsed() > CHOKE_PATIENCE {
-                let idx = job.index;
-                self.job = None;
-                self.sh.release_piece(idx);
+        // Zdławieni za długo — oddajemy części innym, ale nie zrywamy połączenia.
+        if let Some(since) = self.choked_since {
+            if since.elapsed() > CHOKE_PATIENCE && !self.jobs.is_empty() {
+                for job in std::mem::take(&mut self.jobs) {
+                    self.sh.release_piece(job.index);
+                }
             }
         }
-        if let Some(job) = &self.job {
-            if !self.peer_choking && job.last_progress.elapsed() > STALL_TIMEOUT {
-                bail!("peer przestał wysyłać dane");
-            }
+        if !self.peer_choking
+            && self.jobs.iter().any(|j| j.requested() > 0)
+            && self.last_block.elapsed() > STALL_TIMEOUT
+        {
+            bail!("peer przestał wysyłać dane");
         }
         // Obaj mamy wszystko — nic tu po nas.
         if self.sh.complete.load(Relaxed) && self.peer_has.iter().all(|&h| h) {
@@ -813,6 +965,19 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn req_payload((index, begin, len): UploadReq) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[0..4].copy_from_slice(&index.to_be_bytes());
+    p[4..8].copy_from_slice(&begin.to_be_bytes());
+    p[8..12].copy_from_slice(&len.to_be_bytes());
+    p
+}
+
+fn parse_req(p: &[u8]) -> Result<UploadReq> {
+    let n = |i: usize| -> Result<u32> { Ok(u32::from_be_bytes(p[i..i + 4].try_into()?)) };
+    Ok((n(0)?, n(4)?, n(8)?))
 }
 
 /// Osobne zadanie czytające wiadomości (czytanie nie jest „cancel-safe” w select!).
