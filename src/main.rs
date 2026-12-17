@@ -7,6 +7,7 @@
 
 mod bencode;
 mod engine;
+mod nat;
 mod peer;
 mod storage;
 mod torrent;
@@ -924,6 +925,10 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
         t.files.iter().filter(|f| !f.pad).count(),
         t.trackers.len()
     ));
+    let port = d.stats.port_status.lock().unwrap().clone();
+    if running && !port.is_empty() {
+        ui.weak(port);
+    }
     piece_map(ui, &d.stats.have_map.lock().unwrap());
     if !running {
         return;

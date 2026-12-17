@@ -1,6 +1,7 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
+use crate::nat;
 use crate::peer::{self, Limits, PeerMap, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
@@ -62,6 +63,8 @@ pub struct Stats {
     pub peer_map: PeerMap,
     /// Które części mamy (do mapy części w GUI).
     pub have_map: Mutex<Vec<bool>>,
+    /// Stan przekierowania portu na routerze (UPnP / NAT-PMP), do pokazania w GUI.
+    pub port_status: Mutex<String>,
     state: Mutex<State>,
 }
 
@@ -94,6 +97,7 @@ fn new_stats(state: State) -> Arc<Stats> {
         download_secs: Mutex::new(None),
         peer_map: Arc::default(),
         have_map: Mutex::new(Vec::new()),
+        port_status: Mutex::new(String::new()),
         state: Mutex::new(state),
     })
 }
@@ -276,6 +280,26 @@ async fn run(
         .user_agent("mini-torrent/0.3")
         .build()?;
 
+    // --- Otwarcie portu na routerze, odnawiane co 30 min ---
+    let mapping: Arc<Mutex<Option<nat::Mapping>>> = Arc::default();
+    if port != 0 {
+        let (client, mapping, stats) = (client.clone(), mapping.clone(), stats.clone());
+        tokio::spawn(async move {
+            loop {
+                let status = match nat::map_port(&client, port).await {
+                    Ok(m) => {
+                        let s = format!("port {port} otwarty ({})", m.label());
+                        *mapping.lock().unwrap() = Some(m);
+                        s
+                    }
+                    Err(_) => format!("port {port}: router nie pozwolił go otworzyć (UPnP/NAT-PMP)"),
+                };
+                *stats.port_status.lock().unwrap() = status;
+                tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+            }
+        });
+    }
+
     let active: Arc<Mutex<HashSet<SocketAddr>>> = Arc::default();
     let mut pool: VecDeque<SocketAddr> = VecDeque::new();
     let mut known: HashSet<SocketAddr> = HashSet::new();
@@ -340,6 +364,10 @@ async fn run(
             _ = tick.tick() => {
                 if stats.stop.load(Relaxed) {
                     save(snapshot(&sh)).await??;
+                    let m = mapping.lock().unwrap().take();
+                    if let Some(m) = m {
+                        nat::unmap_port(&client, &m, port).await;
+                    }
                     return Ok(if sh.complete.load(Relaxed) { Outcome::Stopped } else { Outcome::Paused });
                 }
                 if dirty && last_resume_save.elapsed() > RESUME_EVERY {
