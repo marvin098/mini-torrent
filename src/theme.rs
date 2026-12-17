@@ -177,6 +177,7 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     Download,
+    Lock,
 }
 
 pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -277,6 +278,23 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronDown => {
             p.add(poly(&[(3.0, 5.0), (7.0, 9.0), (11.0, 5.0)]));
+        }
+        Icon::Lock => {
+            p.rect_stroke(
+                Rect::from_min_max(at(3.0, 6.5), at(11.0, 12.5)),
+                CornerRadius::same(2),
+                line,
+                StrokeKind::Middle,
+            );
+            p.add(poly(&[
+                (5.0, 6.5),
+                (5.0, 4.5),
+                (5.6, 3.0),
+                (7.0, 2.3),
+                (8.4, 3.0),
+                (9.0, 4.5),
+                (9.0, 6.5),
+            ]));
         }
         Icon::ChevronRight => {
             p.add(poly(&[(5.0, 3.0), (9.0, 7.0), (5.0, 11.0)]));
@@ -437,6 +455,11 @@ pub fn dot(ui: &mut Ui, color: Color32) {
 
 /// Przełącznik wł./wył.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
+    toggle_colored(ui, on, ACCENT)
+}
+
+/// Przełącznik w podanym kolorze (np. czerwony dla ustawień, które mogą zaszkodzić).
+pub fn toggle_colored(ui: &mut Ui, on: &mut bool, color: Color32) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -444,7 +467,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
     let bg = if *on {
-        ACCENT
+        color
     } else if resp.hovered() {
         Color32::from_rgb(58, 64, 78)
     } else {

@@ -4,7 +4,15 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
 
 ## [Unreleased]
 
+### Dodane
+
+- Przełącznik „Nie wysyłaj” w ustawieniach (czerwony, z ostrzeżeniem, że może spowolnić
+  pobieranie); gdy włączony, wszyscy peery są dławieni, a pasek stanu pokazuje „↑ wyłączone”.
+
 ### Zmienione
+
+- Lista peerów w szczegółach: ok. 11 widocznych wierszy, stały nagłówek, płynne przewijanie,
+  sortowanie po prędkości pobierania i licznik „połączonych / wysyła do nas”.
 
 - Szybsze pobieranie: kolejka żądań u peera rośnie z jego prędkością (16–256 bloków), a jedna
   sesja pobiera do 4 części naraz, więc nie czeka na koniec bieżącej. Do 80 połączeń wychodzących
