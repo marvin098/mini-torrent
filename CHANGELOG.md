@@ -31,6 +31,13 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
   do panelu pod zębatką; na dole pasek stanu z łączną prędkością.
 - Komunikaty o błędach i informacje można zamknąć.
 
+### Naprawione
+
+- „Stałe odświeżanie” przestawało działać po niektórych akcjach w GUI (okno znów rysowało się
+  nieregularnie i trzeba było wyłączyć i włączyć opcję). Klatki co 1/60 s wyzwala teraz osobny
+  wątek, a nie prośba z wnętrza poprzedniej klatki.
+
+
 ## [0.3.0] - 2026-12-17
 
 ### Dodane

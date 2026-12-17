@@ -136,6 +136,8 @@ struct App {
     no_upload: bool,
     saved_settings: String,
     steady_refresh: bool,
+    /// Kopia `steady_refresh` dla wątku, który budzi okno 60 razy na sekundę.
+    steady_flag: Arc<std::sync::atomic::AtomicBool>,
     closing: Option<Instant>,
     awake: bool,
     picker: Option<FilePicker>,
@@ -219,6 +221,7 @@ impl App {
             no_upload: false,
             saved_settings: String::new(),
             steady_refresh: true,
+            steady_flag: Default::default(),
             closing: None,
             awake: false,
             picker: None,
@@ -232,6 +235,8 @@ impl App {
             show_settings: false,
         };
         app.load_settings();
+        app.steady_flag.store(app.steady_refresh, Relaxed);
+        start_steady_ticker(app.ctx.clone(), app.steady_flag.clone());
         app
     }
 
@@ -785,9 +790,11 @@ impl eframe::App for App {
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
         // gdy aplikacja rysuje nieregularnie (dużo klatek przy ruchu myszy, potem cisza).
-        if self.steady_refresh {
-            ctx.request_repaint_after(Duration::from_secs_f64(1.0 / 60.0));
-        } else {
+        // Klatki co 1/60 s wyzwala osobny wątek (start_steady_ticker): prośba o kolejną klatkę
+        // zgłaszana tylko z wnętrza klatki potrafiła na Windowsie przepaść (np. po oknie wyboru
+        // pliku), a wtedy okno rysowało się już tylko przy ruchu myszy i wracało migotanie.
+        self.steady_flag.store(self.steady_refresh, Relaxed);
+        if !self.steady_refresh {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
@@ -1822,6 +1829,31 @@ fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
 }
 
 // ---------- pomocnicze ----------
+
+/// Wątek, który przy włączonym „Stałym odświeżaniu” prosi o klatkę równo co 1/60 s,
+/// niezależnie od tego, co dzieje się w GUI.
+fn start_steady_ticker(ctx: egui::Context, on: Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let mut next = Instant::now();
+        loop {
+            if on.load(Relaxed) {
+                next += period;
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                } else {
+                    next = now; // spóźnienie (np. uśpiony komputer): nie nadrabiamy klatek
+                }
+                // Nie request_repaint(): ono zawsze zamawia dwie klatki pod rząd, co rozjeżdża tempo.
+                ctx.request_repaint_after(Duration::from_nanos(1));
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
+                next = Instant::now();
+            }
+        }
+    });
+}
 
 /// Odbiera ścieżki od kolejnych uruchomień programu (po jednej w linii).
 fn listen_for_instances(l: std::net::TcpListener, ctx: egui::Context) -> std::sync::mpsc::Receiver<String> {
