@@ -12,27 +12,40 @@ Jeden plik `.exe`, bez instalatora i bez runtime'u.
 ## Funkcje
 
 - Drag & drop pliku `.torrent` do okna, na ikonę `.exe` lub „Otwórz za pomocą…”.
-- Kilka torrentów naraz, każdy na osobnej karcie z paskiem postępu i wykresem prędkości.
+- **Linki magnet**: przycisk „Magnet…” albo po prostu Ctrl+V w oknie. Metadane pobierają się od peerów.
+- **DHT** i **PEX**: peery także bez trackerów (poza torrentami prywatnymi).
 - Trackery HTTP(S) i UDP (BEP 15), torrenty jedno- i wieloplikowe.
-- Weryfikacja części skrótem SHA-1 przed zapisem na dysk.
-- **Seedowanie**: po pobraniu (i w trakcie) wysyła części innym peerom, z opcjonalnym limitem wysyłania.
+- **Wybór plików** w torrentach wieloplikowych (okno przy dodawaniu i przycisk „Pliki”).
+- Kilka torrentów naraz z **kolejką** (ustawienie „Naraz”), każdy na karcie z paskiem postępu,
+  wykresem prędkości, mapą części i listą peerów („Szczegóły”).
+- Weryfikacja części skrótem SHA-1 przed zapisem na dysk; najpierw pobierane najrzadsze części.
+- **Seedowanie** w trakcie i po pobraniu, **limity prędkości** pobierania i wysyłania.
+- **Szyfrowanie połączeń** (MSE/PE) z powrotem do zwykłego połączenia, gdy peer go nie zna.
+- **UPnP / NAT-PMP**: port otwiera się sam na routerze (status w „Szczegółach”).
 - **Wznawianie**: stan zapisuje się co 15 s; po zamknięciu programu, awarii czy restarcie komputera
-  pobieranie rusza od miejsca, w którym stanęło. Lista torrentów wraca sama po ponownym uruchomieniu.
-  Bez pliku stanu program sprawdza dane na dysku i dociąga tylko brakujące lub uszkodzone części.
-- Końcówka pobierania (endgame): ostatnie części pobierane równolegle od kilku peerów.
-- Na Windowsie: pliki rzadkie (sparse) — bez wielominutowych przestojów NTFS przy dużych torrentach —
-  oraz blokada usypiania komputera w trakcie pobierania.
-- Wybór folderu docelowego (domyślnie **Pobrane**), przycisk „Otwórz folder”.
-- Natywna aplikacja: natychmiastowy start, mały apetyt na pamięć.
+  pobieranie rusza od miejsca, w którym stanęło. Bez pliku stanu program sprawdza dane na dysku.
+- Sprawdzanie wolnego miejsca przed startem i czytelny komunikat, gdy dysk się zapełni.
+- Na Windowsie: pliki rzadkie (sparse), blokada usypiania w trakcie pobierania, jedna kopia
+  programu (dwuklik na `.torrent` dodaje go do otwartego okna), przycisk 🔗 do skojarzenia
+  plików `.torrent` i linków magnet, mignięcie paska zadań po zakończeniu pobierania.
+- Ustawienia zapamiętywane między uruchomieniami.
+
+## Gdzie program trzyma dane
+
+Wszystko w `%LOCALAPPDATA%\mini-torrent\`:
+
+- `session.tsv` — lista torrentów (skrót, czy działał, folder, wybrane pliki),
+- `torrents\<hash>.torrent` — kopie dodanych torrentów,
+- `resume\<hash>.resume` — które części są już pobrane,
+- `settings.txt` — ustawienia (`klucz=wartość`).
+
+Usunięcie tego folderu czyści listę i ustawienia; pobrane pliki zostają.
 
 ## Ograniczenia
 
-Projekt jest celowo prosty:
-
-- Brak linków magnet i DHT, więc torrent musi mieć trackery (HTTP lub UDP).
-- Brak UPnP: żeby inni mogli łączyć się z Tobą z internetu, przekieruj na routerze port TCP
-  z zakresu 6881–6999 (program bierze pierwszy wolny, zwykle 6881). Bez tego seedowanie
-  i tak działa na połączeniach, które nawiązujesz sam.
+- Tylko torrenty v1 (BitTorrent v2 / hybrydy w trybie v2 nie są obsługiwane).
+- DHT działa tylko jako klient (pyta o peery, nie przechowuje danych dla innych).
+- Szyfrowanie MSE to zaciemnianie ruchu, a nie ochrona prywatności.
 
 ## Monitory OLED z G-Sync / FreeSync
 
