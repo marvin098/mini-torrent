@@ -13,6 +13,7 @@ mod mse;
 mod nat;
 mod peer;
 mod storage;
+mod theme;
 mod torrent;
 mod tracker;
 
@@ -26,12 +27,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use theme::{
+    Icon, ACCENT, BAR, BG, BORDER, BORDER_SOFT, BORDER_STRONG, CARD, CARD_DIM, DONE, ERROR, HOVER, INPUT,
+    LABEL, MUTED, PAUSED, QUEUED, TEXT, TEXT2, TRACK, UPLOAD,
+};
 use torrent::Torrent;
 
 const HISTORY: usize = 60; // sekund historii prędkości na wykresie
-const ACCENT: Color32 = Color32::from_rgb(222, 165, 132); // pobieranie — rdzawy, w klimacie Rusta
-const UPLOAD: Color32 = Color32::from_rgb(120, 170, 230); // wysyłanie — niebieski
-const DONE: Color32 = Color32::from_rgb(90, 180, 110);
 
 /// Port lokalny, na którym działająca kopia programu przyjmuje pliki od kolejnych uruchomień
 /// (dwuklik na .torrent przy otwartym oknie nie startuje drugiego programu).
@@ -54,8 +56,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("mini-torrent")
-            .with_inner_size([640.0, 540.0])
-            .with_min_inner_size([480.0, 320.0])
+            .with_inner_size([960.0, 640.0])
+            .with_min_inner_size([520.0, 360.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -63,6 +65,7 @@ fn main() -> eframe::Result {
         "mini-torrent",
         options,
         Box::new(|cc| {
+            theme::apply(&cc.egui_ctx);
             let mut app = App::new(cc.egui_ctx.clone());
             app.restore_session();
             // Plik podany jako argument ("Otwórz za pomocą…" albo upuszczony na ikonę .exe)
@@ -142,6 +145,10 @@ struct App {
     magnets: Vec<MagnetJob>,
     /// Okno „Dodaj link magnet” (treść pola).
     magnet_input: Option<String>,
+    filter: Filter,
+    /// Torrenty z rozwiniętymi szczegółami.
+    expanded: std::collections::HashSet<[u8; 20]>,
+    show_settings: bool,
 }
 
 enum Action {
@@ -149,6 +156,26 @@ enum Action {
     Resume(usize),
     PickFiles(usize),
     Unqueue(usize),
+    Toggle(usize),
+}
+
+/// Filtr listy w pasku górnym.
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Active,
+    Done,
+}
+
+impl Filter {
+    fn matches(self, d: &Download) -> bool {
+        let finished = matches!(d.stats.state(), State::Seeding | State::Stopped);
+        match self {
+            Filter::All => true,
+            Filter::Active => !finished && (d.queued || d.stats.state().is_running()),
+            Filter::Done => finished,
+        }
+    }
 }
 
 /// Link magnet, dla którego szukamy metadanych.
@@ -197,6 +224,9 @@ impl App {
             info: None,
             magnets: Vec::new(),
             magnet_input: None,
+            filter: Filter::All,
+            expanded: Default::default(),
+            show_settings: false,
         };
         app.load_settings();
         app
@@ -755,114 +785,124 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading(RichText::new("mini-torrent").color(ACCENT).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    #[cfg(windows)]
-                    if ui
-                        .button("🔗")
-                        .on_hover_text("Otwieraj pliki .torrent i linki magnet w mini-torrent")
-                        .clicked()
-                    {
-                        match register_file_types() {
-                            Ok(()) => {
-                                self.info = Some(
-                                    "Gotowe. Jeśli Windows dalej otwiera .torrent czymś innym: \
-                                     PPM na pliku → Otwórz za pomocą → mini-torrent → Zawsze."
-                                        .into(),
-                                )
-                            }
-                            Err(e) => self.error = Some(format!("Nie udało się ustawić skojarzeń: {e}")),
-                        }
+        let narrow = ctx.content_rect().width() < 760.0;
+        egui::Panel::top("top")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::logo(ui);
+                    ui.label(theme::strong("mini-torrent").size(15.0).color(TEXT));
+                    if !narrow && !self.downloads.is_empty() {
+                        ui.add_space(12.0);
+                        let counts = self.filter_counts();
+                        theme::segmented(
+                            ui,
+                            &mut self.filter,
+                            &[
+                                (Filter::All, format!("Wszystkie {}", counts.0)),
+                                (Filter::Active, format!("Aktywne {}", counts.1)),
+                                (Filter::Done, format!("Gotowe {}", counts.2)),
+                            ],
+                        );
                     }
-                    if ui
-                        .button("🧲 Magnet…")
-                        .on_hover_text("Dodaj link magnet (albo po prostu wciśnij Ctrl+V w oknie)")
-                        .clicked()
-                    {
-                        self.magnet_input = Some(String::new());
-                    }
-                    if ui.button("➕ Dodaj .torrent…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Torrent", &["torrent"])
-                            .pick_file()
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Gear, "Ustawienia", true, self.show_settings)
+                            .clicked()
                         {
-                            self.add_torrent_file(&p);
+                            self.show_settings = !self.show_settings;
                         }
+                        if theme::button(ui, Some(Icon::Plus), "Dodaj torrent", true)
+                            .on_hover_text("Wybierz plik .torrent (albo przeciągnij go do okna)")
+                            .clicked()
+                        {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Torrent", &["torrent"])
+                                .pick_file()
+                            {
+                                self.add_torrent_file(&p);
+                            }
+                        }
+                        if theme::button(ui, Some(Icon::Magnet), "Magnet", false)
+                            .on_hover_text("Dodaj link magnet (albo po prostu wciśnij Ctrl+V w oknie)")
+                            .clicked()
+                        {
+                            self.magnet_input = Some(String::new());
+                        }
+                    });
+                });
+            });
+
+        self.status_bar(ui);
+        if self.show_settings {
+            self.settings_panel(ui);
+        }
+
+        let mut action = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
+                left: 20,
+                right: 10,
+                top: 12,
+                bottom: 12,
+            }))
+            .show(ui, |ui| {
+                self.banner(ui);
+                if (self.downloads.is_empty() && self.magnets.is_empty()) || hovering {
+                    ui.set_max_width(ui.available_width() - 10.0);
+                    drop_zone(ui, hovering);
+                    return;
+                }
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    if self.filter != Filter::Done {
+                        for j in &self.magnets {
+                            magnet_card(ui, j);
+                        }
+                    }
+                    // 10 px z prawej zostaje na pasek przewijania (reszta marginesu jest w panelu).
+                    let width = ui.available_width() - 10.0;
+                    let mut shown = 0;
+                    for (i, d) in self.downloads.iter().enumerate() {
+                        if !self.filter.matches(d) {
+                            continue;
+                        }
+                        shown += 1;
+                        let open = self.expanded.contains(&d.torrent.info_hash);
+                        let card = ui.allocate_ui(egui::vec2(width, 0.0), |ui| {
+                            ui.set_max_width(width);
+                            download_card(ui, i, d, open)
+                        });
+                        if let Some(a) = card.inner {
+                            action = Some(a);
+                        }
+                    }
+                    if shown == 0 && (self.filter == Filter::Done || self.magnets.is_empty()) {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak(match self.filter {
+                                Filter::Done => "Nic jeszcze się nie pobrało do końca.",
+                                _ => "Nic się teraz nie pobiera.",
+                            });
+                        });
                     }
                 });
             });
-            ui.horizontal(|ui| {
-                ui.label("Zapisuj do:");
-                ui.monospace(self.out_dir.display().to_string());
-                if ui.small_button("Zmień…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().set_directory(&self.out_dir).pick_folder() {
-                        self.out_dir = p;
-                    }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Limit pobierania:");
-                limit_field(ui, &mut self.download_limit_mb)
-                    .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
-                ui.label("wysyłania:");
-                limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
-                    "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
-                );
-                ui.separator();
-                ui.label("Naraz:");
-                ui.add(
-                    egui::DragValue::new(&mut self.max_active)
-                        .range(0..=50)
-                        .custom_formatter(|v, _| if v < 1.0 { "∞".into() } else { format!("{v:.0}") }),
-                )
-                .on_hover_text("Ile torrentów pobiera jednocześnie; reszta czeka w kolejce. 0 = bez limitu.");
-                ui.separator();
-                ui.checkbox(&mut self.encryption, "Szyfrowanie").on_hover_text(
-                    "Szyfruje połączenia z peerami (MSE/PE), gdy druga strona to obsługuje. \
-                     Pomaga, gdy dostawca internetu spowalnia torrenty.",
-                );
-                ui.separator();
-                ui.checkbox(&mut self.steady_refresh, "Stałe odświeżanie")
-                    .on_hover_text(
-                        "Usuwa migotanie na monitorach OLED z G-Sync/FreeSync (stałe 60 klatek/s).",
-                    );
-            });
-            if let Some(err) = &self.error {
-                ui.colored_label(Color32::from_rgb(230, 90, 90), err);
-            } else if let Some(info) = &self.info {
-                ui.colored_label(DONE, info);
-            }
-            ui.add_space(6.0);
-        });
-
-        let mut action = None;
-        egui::CentralPanel::default().show(ui, |ui| {
-            if (self.downloads.is_empty() && self.magnets.is_empty()) || hovering {
-                drop_zone(ui, hovering);
-                return;
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for j in &self.magnets {
-                    magnet_card(ui, j);
-                    ui.add_space(8.0);
-                }
-                for (i, d) in self.downloads.iter().enumerate() {
-                    if let Some(a) = download_card(ui, i, d) {
-                        action = Some(a);
-                    }
-                    ui.add_space(8.0);
-                }
-            });
-        });
         match action {
             Some(Action::Remove(i)) => self.remove(i),
             Some(Action::Resume(i)) => self.resume(i),
             Some(Action::Unqueue(i)) => {
                 self.downloads[i].queued = false;
                 self.save_session();
+            }
+            Some(Action::Toggle(i)) => {
+                let h = self.downloads[i].torrent.info_hash;
+                if !self.expanded.remove(&h) {
+                    self.expanded.insert(h);
+                }
             }
             Some(Action::PickFiles(i)) => {
                 let d = &self.downloads[i];
@@ -879,6 +919,251 @@ impl eframe::App for App {
         self.file_picker(&ctx);
         self.magnet_window(&ctx);
     }
+}
+
+impl App {
+    /// (wszystkie, aktywne, gotowe) — liczby do filtra.
+    fn filter_counts(&self) -> (usize, usize, usize) {
+        let active = self
+            .downloads
+            .iter()
+            .filter(|d| Filter::Active.matches(d))
+            .count();
+        let done = self.downloads.iter().filter(|d| Filter::Done.matches(d)).count();
+        (self.downloads.len(), active + self.magnets.len(), done)
+    }
+
+    /// Komunikat o błędzie albo informacja, z przyciskiem zamknięcia.
+    fn banner(&mut self, ui: &mut egui::Ui) {
+        let (text, color, is_err) = match (&self.error, &self.info) {
+            (Some(e), _) => (e.clone(), ERROR, true),
+            (None, Some(i)) => (i.clone(), DONE, false),
+            _ => return,
+        };
+        let mut close = false;
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.10))
+            .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 4,
+                top: 4,
+                bottom: 4,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = theme::icon_button(ui, Icon::Close, "Zamknij", true, false).clicked();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                        });
+                    });
+                });
+            });
+        ui.add_space(8.0);
+        if close {
+            if is_err {
+                self.error = None;
+            } else {
+                self.info = None;
+            }
+        }
+    }
+
+    /// Pasek stanu na dole okna: łączne prędkości, kolejka, folder zapisu.
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        let (down, up) = self
+            .downloads
+            .iter()
+            .filter(|d| d.stats.state().is_running())
+            .fold((0.0, 0.0), |(a, b), d| {
+                (a + avg(&d.down_history), b + avg(&d.up_history))
+            });
+        let queued = self.downloads.iter().filter(|d| d.queued).count();
+        egui::Panel::bottom("status")
+            .exact_size(34.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BAR)
+                    .stroke(Stroke::new(1.0, BORDER_SOFT))
+                    .inner_margin(egui::Margin::symmetric(20, 0)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    ui.label(theme::mono(format!("↓ {}/s", human(down as u64)), 12.0, ACCENT));
+                    ui.label(theme::mono(format!("↑ {}/s", human(up as u64)), 12.0, UPLOAD));
+                    let mut parts = vec![format!("aktywne: {}", self.active_count())];
+                    if queued > 0 {
+                        parts.push(format!("w kolejce: {queued}"));
+                    }
+                    ui.label(RichText::new(parts.join(" · ")).size(12.0).color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enc = if self.encryption {
+                            "Szyfrowanie wł."
+                        } else {
+                            "Szyfrowanie wył."
+                        };
+                        ui.label(RichText::new(enc).size(12.0).color(MUTED));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    egui::Label::new(theme::mono(
+                                        self.out_dir.display().to_string(),
+                                        12.0,
+                                        TEXT2,
+                                    ))
+                                    .truncate(),
+                                );
+                                ui.label(RichText::new("Zapis:").size(12.0).color(MUTED));
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    /// Panel ustawień po prawej (zębatka w pasku górnym).
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::right("settings")
+            .exact_size(310.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(CARD_DIM)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .inner_margin(egui::Margin::symmetric(20, 16)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::strong("Ustawienia").size(16.0).color(TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::icon_button(ui, Icon::Close, "Zamknij", true, false).clicked() {
+                            self.show_settings = false;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    theme::section(ui, "Pobieranie");
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Zapisuj do").size(12.0).color(MUTED));
+                    ui.horizontal(|ui| {
+                        let change = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let r = theme::button(ui, None, "Zmień…", false);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                egui::Frame::new()
+                                    .fill(INPUT)
+                                    .stroke(Stroke::new(1.0, BORDER_STRONG))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(theme::mono(
+                                                self.out_dir.display().to_string(),
+                                                12.0,
+                                                TEXT,
+                                            ))
+                                            .truncate(),
+                                        );
+                                    });
+                            });
+                            r
+                        });
+                        if change.inner.clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_directory(&self.out_dir).pick_folder() {
+                                self.out_dir = p;
+                            }
+                        }
+                    });
+                    setting_row(ui, "Naraz pobieraj", |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.max_active)
+                                .range(0..=50)
+                                .custom_formatter(|v, _| if v < 1.0 { "∞".into() } else { format!("{v:.0}") }),
+                        )
+                        .on_hover_text("Ile torrentów pobiera jednocześnie; reszta czeka w kolejce. 0 = bez limitu.");
+                    });
+
+                    ui.add_space(12.0);
+                    theme::section(ui, "Limity prędkości");
+                    setting_row(ui, "Pobieranie", |ui| {
+                        limit_field(ui, &mut self.download_limit_mb)
+                            .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
+                    });
+                    setting_row(ui, "Wysyłanie", |ui| {
+                        limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
+                            "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
+                        );
+                    });
+
+                    ui.add_space(12.0);
+                    theme::section(ui, "Połączenia i ekran");
+                    toggle_row(
+                        ui,
+                        "Szyfrowanie",
+                        "MSE/PE, gdy peer je obsługuje. Pomaga, gdy dostawca spowalnia torrenty.",
+                        &mut self.encryption,
+                    );
+                    toggle_row(
+                        ui,
+                        "Stałe odświeżanie",
+                        "Stałe 60 klatek/s: bez migotania na OLED z G-Sync/FreeSync.",
+                        &mut self.steady_refresh,
+                    );
+
+                    #[cfg(windows)]
+                    {
+                        ui.add_space(12.0);
+                        theme::section(ui, "System");
+                        ui.add_space(2.0);
+                        if theme::button(ui, None, "Otwieraj .torrent i magnet w mini-torrent", false).clicked() {
+                            match register_file_types() {
+                                Ok(()) => {
+                                    self.info = Some(
+                                        "Gotowe. Jeśli Windows dalej otwiera .torrent czymś innym: \
+                                         PPM na pliku → Otwórz za pomocą → mini-torrent → Zawsze."
+                                            .into(),
+                                    )
+                                }
+                                Err(e) => self.error = Some(format!("Nie udało się ustawić skojarzeń: {e}")),
+                            }
+                        }
+                    }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Zmiany zapisują się od razu.").size(12.0).color(LABEL));
+                });
+            });
+    }
+}
+
+/// Wiersz ustawień: opis z lewej, kontrolka z prawej.
+fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
+        ui.label(label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+    });
+}
+
+fn toggle_row(ui: &mut egui::Ui, label: &str, desc: &str, value: &mut bool) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::toggle(ui, value);
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(label);
+                ui.add(egui::Label::new(RichText::new(desc).size(12.0).color(LABEL)).wrap());
+            });
+        });
+    });
+    ui.add_space(4.0);
 }
 
 /// Pole limitu prędkości w MB/s (0 = bez limitu).
@@ -905,39 +1190,98 @@ fn limit_field(ui: &mut egui::Ui, value: &mut f64) -> egui::Response {
 }
 
 fn drop_zone(ui: &mut egui::Ui, hovering: bool) {
-    let rect = ui.available_rect_before_wrap().shrink(12.0);
-    let (col, fill) = if hovering {
-        (ACCENT, ACCENT.gamma_multiply(0.12))
+    let rect = ui.available_rect_before_wrap().shrink2(egui::vec2(0.0, 4.0));
+    let (col, fill, stroke) = if hovering {
+        (ACCENT, ACCENT.gamma_multiply(0.08), ACCENT)
     } else {
-        (ui.visuals().weak_text_color(), Color32::TRANSPARENT)
+        (MUTED, CARD_DIM, BORDER)
     };
     let p = ui.painter();
-    p.rect(rect, 12.0, fill, Stroke::new(2.0, col), egui::StrokeKind::Inside);
-    let text = if hovering {
-        "Upuść, żeby zacząć pobieranie"
+    p.rect(
+        rect,
+        12.0,
+        fill,
+        Stroke::new(1.5, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let badge = egui::Rect::from_center_size(theme::offset(c, 0.0, -34.0), egui::Vec2::splat(52.0));
+    p.rect_filled(
+        badge,
+        14.0,
+        if hovering {
+            ACCENT.gamma_multiply(0.2)
+        } else {
+            HOVER
+        },
+    );
+    theme::paint_icon(
+        p,
+        egui::Rect::from_center_size(badge.center(), egui::Vec2::splat(26.0)),
+        Icon::Download,
+        if hovering { ACCENT } else { TEXT2 },
+    );
+    let (title, hint) = if hovering {
+        ("Upuść, żeby zacząć pobieranie", "")
     } else {
-        "Przeciągnij tutaj plik .torrent"
+        (
+            "Przeciągnij tutaj plik .torrent",
+            "albo kliknij „Dodaj torrent”, albo wklej link magnet (Ctrl+V)",
+        )
     };
     p.text(
-        rect.center() - egui::vec2(0.0, 10.0),
+        theme::offset(c, 0.0, 14.0),
         egui::Align2::CENTER_CENTER,
-        "⬇",
-        egui::FontId::proportional(42.0),
-        col,
+        title,
+        egui::FontId::new(16.0, egui::FontFamily::Name("semibold".into())),
+        if hovering { ACCENT } else { TEXT },
     );
     p.text(
-        rect.center() + egui::vec2(0.0, 32.0),
+        theme::offset(c, 0.0, 38.0),
         egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::proportional(18.0),
+        hint,
+        egui::FontId::proportional(12.5),
         col,
     );
 }
 
-fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
+/// Etykieta i kolor stanu torrenta.
+fn state_look(d: &Download, state: &State, stopping: bool) -> (&'static str, Color32) {
+    if stopping {
+        return ("Zatrzymywanie…", MUTED);
+    }
+    if d.queued {
+        return ("W kolejce", QUEUED);
+    }
+    match state {
+        State::Checking => ("Sprawdzanie", MUTED),
+        State::Connecting => ("Łączenie", ACCENT),
+        State::Downloading => ("Pobieranie", ACCENT),
+        State::Seeding => ("Seedowanie", DONE),
+        State::Stopped => ("Pobrane", DONE),
+        State::Paused => ("Wstrzymane", PAUSED),
+        State::Error(_) => ("Błąd", ERROR),
+    }
+}
+
+fn card_frame(open: bool) -> egui::Frame {
+    egui::Frame::new()
+        .fill(if open { CARD } else { CARD_DIM })
+        .stroke(Stroke::new(1.0, if open { BORDER } else { BORDER_SOFT }))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin {
+            left: 16,
+            right: 10,
+            top: 8,
+            bottom: 12,
+        })
+}
+
+fn download_card(ui: &mut egui::Ui, i: usize, d: &Download, open: bool) -> Option<Action> {
     let mut action = None;
     let state = d.stats.state();
     let stopping = d.stats.stop.load(Relaxed) && state.is_running();
+    let running = state.is_running();
     let t = &d.torrent;
     let total = d.stats.wanted_pieces.load(Relaxed).max(1);
     let total_bytes = d.stats.wanted_bytes.load(Relaxed);
@@ -946,196 +1290,293 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
     let multi = t.files.iter().filter(|f| !f.pad).count() > 1;
     let (down, up) = (avg(&d.down_history), avg(&d.up_history));
     let uploaded = d.stats.uploaded.load(Relaxed);
+    let (label, color) = state_look(d, &state, stopping);
 
-    egui::Frame::group(ui.style())
-        .corner_radius(8.0)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&t.name).strong().size(15.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if stopping {
-                        ui.add_enabled(false, egui::Button::new("Zatrzymywanie…"));
-                    } else if state.is_running() {
-                        let label = if state == State::Seeding {
-                            "⏹ Zakończ seedowanie"
-                        } else {
-                            "■ Zatrzymaj"
-                        };
-                        if ui.button(label).clicked() {
-                            d.stats.stop.store(true, Relaxed);
-                        }
+    card_frame(open).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            theme::dot(ui, color);
+            ui.add_space(2.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let chevron = if open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                let tip = if open {
+                    "Zwiń szczegóły"
+                } else {
+                    "Szczegóły: części, prędkość, peery"
+                };
+                if theme::icon_button(ui, chevron, tip, true, open).clicked() {
+                    action = Some(Action::Toggle(i));
+                }
+                if theme::icon_button(ui, Icon::Folder, "Otwórz folder", true, false).clicked() {
+                    open_folder(&d.out_dir.join(t.files[0].path.components().next().unwrap()));
+                }
+                if multi {
+                    let tip = if running {
+                        "Zatrzymaj torrent, żeby zmienić wybór plików."
                     } else {
-                        if ui
-                            .button("🗑 Usuń")
-                            .on_hover_text("Usuwa z listy. Pobrane pliki zostają na dysku.")
-                            .clicked()
-                        {
-                            action = Some(Action::Remove(i));
-                        }
-                        let label = if d.queued {
-                            "▶ Start teraz"
-                        } else if state == State::Stopped {
-                            "▶ Seeduj"
-                        } else {
-                            "▶ Wznów"
-                        };
-                        if ui.button(label).clicked() {
-                            action = Some(Action::Resume(i));
-                        }
-                        if d.queued && ui.button("✕ Z kolejki").clicked() {
-                            action = Some(Action::Unqueue(i));
-                        }
-                    }
-                    if multi
-                        && ui
-                            .add_enabled(!state.is_running(), egui::Button::new("📄 Pliki"))
-                            .on_hover_text("Wybór plików do pobrania (zatrzymaj torrent, żeby zmienić).")
-                            .on_disabled_hover_text("Zatrzymaj torrent, żeby zmienić wybór plików.")
-                            .clicked()
-                    {
+                        "Wybór plików do pobrania"
+                    };
+                    if theme::icon_button(ui, Icon::Files, tip, !running, false).clicked() {
                         action = Some(Action::PickFiles(i));
                     }
-                    if ui.button("📂").on_hover_text("Otwórz folder").clicked() {
-                        open_folder(&d.out_dir.join(t.files[0].path.components().next().unwrap()));
+                }
+                if !running {
+                    if theme::icon_button(
+                        ui,
+                        Icon::Trash,
+                        "Usuń z listy (pobrane pliki zostają na dysku)",
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        action = Some(Action::Remove(i));
+                    }
+                    if d.queued
+                        && theme::icon_button(ui, Icon::Close, "Wyjmij z kolejki", true, false).clicked()
+                    {
+                        action = Some(Action::Unqueue(i));
+                    }
+                    let tip = if d.queued {
+                        "Start teraz (z pominięciem kolejki)"
+                    } else if state == State::Stopped {
+                        "Seeduj"
+                    } else {
+                        "Wznów"
+                    };
+                    if theme::icon_button(ui, Icon::Play, tip, true, false).clicked() {
+                        action = Some(Action::Resume(i));
+                    }
+                } else if !stopping {
+                    let (icon, tip) = if state == State::Seeding {
+                        (Icon::Stop, "Zakończ seedowanie")
+                    } else {
+                        (Icon::Pause, "Wstrzymaj")
+                    };
+                    if theme::icon_button(ui, icon, tip, true, false).clicked() {
+                        d.stats.stop.store(true, Relaxed);
+                    }
+                }
+                ui.add_space(8.0);
+                if running && !stopping {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.label(theme::mono(format!("↑ {}/s", human(up as u64)), 12.0, UPLOAD));
+                    if state != State::Seeding {
+                        ui.label(theme::mono(format!("↓ {}/s", human(down as u64)), 12.0, ACCENT));
+                    }
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(4.0);
+                }
+                theme::pill(ui, label, color);
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = egui::Label::new(theme::strong(&t.name).size(14.0).color(TEXT))
+                        .truncate()
+                        .sense(egui::Sense::click());
+                    if ui
+                        .add(name)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        action = Some(Action::Toggle(i));
                     }
                 });
             });
+        });
 
-            let (fraction, bar_color, bar_text) = if state == State::Checking {
-                let c = d.stats.checked_pieces.load(Relaxed);
-                let f = c as f32 / t.pieces.len() as f32;
-                (
-                    f,
-                    Color32::from_gray(140),
-                    format!("Sprawdzanie danych na dysku… {:.0}%", f * 100.0),
-                )
+        let ui_right = ui.max_rect().right() - 6.0;
+        ui.scope(|ui| {
+            ui.set_max_width(ui_right - ui.min_rect().left());
+            let fraction = if state == State::Checking {
+                d.stats.checked_pieces.load(Relaxed) as f32 / t.pieces.len().max(1) as f32
             } else {
-                let f = done as f32 / total as f32;
-                let col = match state {
-                    State::Seeding | State::Stopped => DONE,
-                    State::Paused | State::Error(_) => Color32::from_gray(120),
-                    _ => ACCENT,
-                };
-                (
-                    f,
-                    col,
-                    format!(
-                        "{:.1}%  ·  {} / {}",
-                        f * 100.0,
-                        human(have_bytes),
-                        human(total_bytes)
-                    ),
-                )
+                done as f32 / total as f32
             };
-            ui.add(egui::ProgressBar::new(fraction).fill(bar_color).text(bar_text));
+            theme::progress(ui, fraction, color);
 
+            let pct = format!("{:.0}%", fraction * 100.0);
+            let sizes = format!("{} z {}", human(have_bytes), human(total_bytes));
             let peers = d.stats.peers.load(Relaxed);
-            let up_part = format!("⬆ {}/s · wysłano {}", human(up as u64), human(uploaded));
-            let status = match &state {
-                _ if d.queued => "⏳ W kolejce: ruszy, gdy skończy się któreś z pobierań.".into(),
+            let mut parts: Vec<String> = Vec::new();
+            let mut lead = Some(pct.clone());
+            let mut tail_color = MUTED;
+            match &state {
+                _ if d.queued => {
+                    lead = None;
+                    parts.push(human(total_bytes));
+                    parts.push("ruszy, gdy skończy się któreś z pobierań".into());
+                }
                 State::Checking => {
-                    "Sprawdzam, co już jest pobrane (pierwsze wznowienie trwa chwilę)…".to_string()
+                    parts.push("sprawdzam, co już jest pobrane (pierwsze wznowienie trwa chwilę)".into());
                 }
                 State::Connecting => {
+                    parts.push(sizes);
                     let known = d.stats.known_peers.load(Relaxed);
-                    if known == 0 {
-                        if t.private {
-                            format!("Łączenie z trackerami ({})…", t.trackers.len())
-                        } else {
-                            format!("Szukanie peerów (trackery: {}, DHT)…", t.trackers.len())
-                        }
+                    parts.push(if known > 0 {
+                        format!("łączenie z peerami (znanych: {known})…")
+                    } else if t.private {
+                        format!("łączenie z trackerami ({})…", t.trackers.len())
                     } else {
-                        format!("Łączenie z peerami (znanych: {known})…")
-                    }
+                        format!("szukanie peerów (trackery: {}, DHT)…", t.trackers.len())
+                    });
                 }
                 State::Downloading => {
+                    parts.push(sizes);
+                    parts.push(format!("peery: {peers}"));
                     let eta = if down > 1.0 {
                         format_duration(total_bytes.saturating_sub(have_bytes) as f64 / down)
                     } else {
                         "—".into()
                     };
-                    format!(
-                        "⬇ {}/s   ·   {up_part}   ·   peery: {peers}   ·   zostało: {eta}",
-                        human(down as u64)
-                    )
+                    parts.push(format!("zostało: {eta}"));
                 }
                 State::Seeding => {
-                    let took = d
-                        .stats
-                        .download_secs
-                        .lock()
-                        .unwrap()
-                        .map(|s| format!("pobrano w {} · ", format_duration(s)));
-                    format!(
-                        "✔ {}Seedowanie   ·   {up_part}   ·   peery: {peers}",
-                        took.unwrap_or_default()
-                    )
+                    lead = None;
+                    parts.push(human(total_bytes));
+                    if let Some(s) = *d.stats.download_secs.lock().unwrap() {
+                        parts.push(format!("pobrano w {}", format_duration(s)));
+                    }
+                    parts.push(format!("wysłano {}", human(uploaded)));
+                    parts.push(format!("peery: {peers}"));
                 }
-                State::Paused => "Wstrzymane — „Wznów” zacznie od miejsca, w którym skończyło.".into(),
-                State::Stopped => "✔ Pobrane".into(),
-                State::Error(e) => format!("Błąd: {e}"),
-            };
-            ui.label(status);
-
-            if !d.down_history.is_empty() && state.is_running() {
-                speed_chart(ui, &d.down_history, &d.up_history);
+                State::Paused => {
+                    parts.push(sizes);
+                    parts.push("„Wznów” zacznie od miejsca, w którym skończyło".into());
+                }
+                State::Stopped => {
+                    lead = None;
+                    parts.push(human(total_bytes));
+                    parts.push(format!("wysłano {}", human(uploaded)));
+                }
+                State::Error(e) => {
+                    parts.push(e.clone());
+                    tail_color = ERROR;
+                }
             }
-            egui::CollapsingHeader::new("Szczegóły")
-                .id_salt(t.info_hash)
-                .show(ui, |ui| details(ui, d, state.is_running()));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                if let Some(l) = lead {
+                    ui.label(RichText::new(l).size(12.0).color(TEXT2));
+                }
+                for p in parts {
+                    ui.label(RichText::new(p).size(12.0).color(tail_color));
+                }
+            });
+
+            if open {
+                ui.add_space(2.0);
+                theme::hline(ui);
+                ui.add_space(2.0);
+                details(ui, d, running);
+            }
         });
+    });
     action
 }
 
 fn magnet_card(ui: &mut egui::Ui, j: &MagnetJob) {
-    egui::Frame::group(ui.style())
-        .corner_radius(8.0)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("🧲 {}", j.magnet.display_name()))
-                        .strong()
-                        .size(15.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let stopping = j.stop.load(Relaxed);
-                    if ui.add_enabled(!stopping, egui::Button::new("✕ Anuluj")).clicked() {
-                        j.stop.store(true, Relaxed);
-                    }
+    card_frame(false).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            theme::dot(ui, ACCENT);
+            ui.add_space(2.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let stopping = j.stop.load(Relaxed);
+                if theme::icon_button(ui, Icon::Close, "Anuluj", !stopping, false).clicked() {
+                    j.stop.store(true, Relaxed);
+                }
+                ui.add_space(8.0);
+                theme::pill(ui, "Magnet", ACCENT);
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(theme::strong(j.magnet.display_name()).size(14.0).color(TEXT))
+                            .truncate(),
+                    );
                 });
             });
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(j.status.lock().unwrap().as_str());
-            });
         });
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+            ui.label(
+                RichText::new(j.status.lock().unwrap().as_str())
+                    .size(12.0)
+                    .color(MUTED),
+            );
+        });
+    });
 }
 
-/// Mapa części i lista peerów.
+/// Szczegóły torrenta: mapa części, wykres prędkości i lista peerów (dwie kolumny, gdy jest miejsce).
 fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
+    let w = ui.available_width();
+    if w >= 640.0 && running {
+        let gap = 24.0;
+        let col = (w - gap) / 2.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                egui::vec2(col, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col);
+                    details_overview(ui, d, running);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(col, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col);
+                    peers_table(ui, d);
+                },
+            );
+        });
+    } else {
+        details_overview(ui, d, running);
+        if running {
+            ui.add_space(6.0);
+            peers_table(ui, d);
+        }
+    }
+}
+
+fn details_overview(ui: &mut egui::Ui, d: &Download, running: bool) {
     let t = &d.torrent;
-    ui.label(format!(
+    ui.spacing_mut().item_spacing.y = 6.0;
+    theme::section(ui, "Części");
+    piece_map(ui, &d.stats.have_map.lock().unwrap());
+    let small = |s: String| RichText::new(s).size(12.0).color(MUTED);
+    ui.label(small(format!(
         "{} części po {} · plików: {} · trackerów: {}",
         t.pieces.len(),
         human(t.piece_length),
         t.files.iter().filter(|f| !f.pad).count(),
         t.trackers.len()
-    ));
+    )));
     let port = d.stats.port_status.lock().unwrap().clone();
     if running && !port.is_empty() {
-        ui.weak(port);
+        ui.add(egui::Label::new(small(port)).wrap());
     }
-    piece_map(ui, &d.stats.have_map.lock().unwrap());
-    if !running {
-        return;
+    if running && !d.down_history.is_empty() {
+        ui.add_space(6.0);
+        theme::section(ui, "Prędkość, ostatnia minuta");
+        speed_chart(ui, &d.down_history, &d.up_history);
     }
+}
+
+fn peers_table(ui: &mut egui::Ui, d: &Download) {
+    let t = &d.torrent;
+    theme::section(ui, "Peery");
     let peers = d.stats.peer_map.lock().unwrap();
     if peers.is_empty() {
-        ui.weak("Brak połączonych peerów.");
+        ui.label(RichText::new("Brak połączonych peerów.").size(12.0).color(MUTED));
         return;
     }
     let mut rows: Vec<_> = peers.iter().collect();
@@ -1145,36 +1586,41 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
         (rb.0 + rb.1).total_cmp(&(ra.0 + ra.1))
     });
     let n = t.pieces.len().max(1) as f32;
-    egui::ScrollArea::vertical()
+    let cell = |s: String, c: Color32| RichText::new(s).size(12.0).color(c);
+    egui::ScrollArea::both()
         .id_salt(("peers", t.info_hash))
-        .max_height(180.0)
+        .max_height(190.0)
+        .max_width(ui.available_width())
         .show(ui, |ui| {
             egui::Grid::new(("peer_grid", t.info_hash))
-                .striped(true)
                 .num_columns(6)
+                .spacing(egui::vec2(14.0, 6.0))
                 .show(ui, |ui| {
-                    for h in ["Adres", "Klient", "Ma", "⬇", "⬆", ""] {
-                        ui.strong(h);
+                    for h in ["Adres", "Klient", "Ma", "↓", "↑", ""] {
+                        ui.label(cell(h.into(), LABEL));
                     }
                     ui.end_row();
                     for (addr, st) in rows {
                         let (dr, ur) = rate(addr);
-                        ui.monospace(addr.to_string());
-                        ui.label(st.client.lock().unwrap().as_str());
-                        ui.label(format!("{:.0}%", st.pieces.load(Relaxed) as f32 / n * 100.0));
-                        ui.label(format!("{}/s", human(dr as u64)));
-                        ui.label(format!("{}/s", human(ur as u64)));
+                        ui.label(theme::mono(addr.to_string(), 11.5, TEXT2));
+                        ui.label(cell(st.client.lock().unwrap().clone(), MUTED));
+                        ui.label(cell(
+                            format!("{:.0}%", st.pieces.load(Relaxed) as f32 / n * 100.0),
+                            MUTED,
+                        ));
+                        ui.label(cell(format!("{}/s", human(dr as u64)), TEXT2));
+                        ui.label(cell(format!("{}/s", human(ur as u64)), MUTED));
                         let mut flags = Vec::new();
+                        if st.encrypted.load(Relaxed) {
+                            flags.push("szyfr.");
+                        }
                         if st.incoming.load(Relaxed) {
                             flags.push("przych.");
                         }
                         if st.choking.load(Relaxed) {
                             flags.push("dławi");
                         }
-                        if st.encrypted.load(Relaxed) {
-                            flags.push("🔒");
-                        }
-                        ui.weak(flags.join(", "));
+                        ui.label(cell(flags.join(" · "), LABEL));
                         ui.end_row();
                     }
                 });
@@ -1183,9 +1629,9 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
 
 /// Pasek z kolorem każdego fragmentu: im więcej pobranych części w fragmencie, tym jaśniej.
 fn piece_map(ui: &mut egui::Ui, have: &[bool]) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 3.0, TRACK);
     if have.is_empty() {
         return;
     }
@@ -1212,9 +1658,9 @@ fn piece_map(ui: &mut egui::Ui, have: &[bool]) {
 
 /// Wykres prędkości z ostatniej minuty: pobieranie (rdzawy) i wysyłanie (niebieski).
 fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 6.0, INPUT);
     let max = down.iter().chain(up.iter()).cloned().fold(1.0, f64::max);
     let step = rect.width() / (HISTORY - 1) as f32;
 
@@ -1225,7 +1671,7 @@ fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
             .enumerate()
             .map(|(i, &v)| {
                 let x = rect.left() + offset + i as f32 * step;
-                let y = rect.bottom() - 4.0 - (v / max) as f32 * (rect.height() - 8.0);
+                let y = rect.bottom() - 4.0 - (v / max) as f32 * (rect.height() - 18.0);
                 egui::pos2(x, y)
             })
             .collect();
@@ -1243,19 +1689,19 @@ fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
                 ];
                 painter.add(egui::Shape::convex_polygon(
                     quad,
-                    color.gamma_multiply(0.15),
+                    color.gamma_multiply(0.12),
                     Stroke::NONE,
                 ));
             }
         }
-        painter.add(egui::Shape::line(points, Stroke::new(1.8, color)));
+        painter.add(egui::Shape::line(points, Stroke::new(1.6, color)));
     }
     painter.text(
-        rect.left_top() + egui::vec2(6.0, 4.0),
+        rect.left_top() + egui::vec2(8.0, 5.0),
         egui::Align2::LEFT_TOP,
         format!("max {}/s", human(max as u64)),
-        egui::FontId::proportional(11.0),
-        ui.visuals().weak_text_color(),
+        egui::FontId::monospace(10.5),
+        LABEL,
     );
 }
 
