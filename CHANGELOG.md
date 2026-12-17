@@ -2,7 +2,7 @@
 
 Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-17
 
 ### Dodane
 
@@ -68,4 +68,5 @@ Pierwsza wersja: lekki klient BitTorrent z GUI w egui. Parser bencode, trackery 
 torrenty jedno- i wieloplikowe, weryfikacja części SHA-1, kilka torrentów naraz z paskiem postępu
 i wykresem prędkości, drag & drop pliku `.torrent`.
 
+[0.3.0]: https://github.com/marvin098/mini-torrent/compare/0.2.0...0.3.0
 [0.2.0]: https://github.com/marvin098/mini-torrent/compare/29aea94...0.2.0
