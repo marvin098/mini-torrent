@@ -17,8 +17,12 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-const MAX_OUTGOING: usize = 40;
-const MAX_INCOMING: usize = 30;
+const MAX_OUTGOING: usize = 80;
+const MAX_INCOMING: usize = 50;
+/// Ilu peerom naraz wysyłamy (najlepszym), plus jeden wybierany na próbę.
+const UPLOAD_SLOTS: usize = 4;
+const RECHOKE_EVERY: Duration = Duration::from_secs(10);
+const OPTIMISTIC_EVERY: u32 = 3; // co tyle przeliczeń zmieniamy peera „na próbę”
 const REANNOUNCE: Duration = Duration::from_secs(120);
 const RESUME_EVERY: Duration = Duration::from_secs(15);
 
@@ -52,7 +56,7 @@ pub struct Stats {
     pub wanted_bytes: AtomicU64,
     pub checked_pieces: AtomicUsize,
     /// Bajty pobrane w tej sesji (do liczenia prędkości).
-    pub downloaded: AtomicU64,
+    pub downloaded: Arc<AtomicU64>,
     pub uploaded: Arc<AtomicU64>,
     pub peers: AtomicUsize,
     pub known_peers: AtomicUsize,
@@ -88,7 +92,7 @@ fn new_stats(state: State) -> Arc<Stats> {
         wanted_pieces: AtomicUsize::new(0),
         wanted_bytes: AtomicU64::new(0),
         checked_pieces: AtomicUsize::new(0),
-        downloaded: AtomicU64::new(0),
+        downloaded: Arc::new(AtomicU64::new(0)),
         uploaded: Arc::new(AtomicU64::new(0)),
         peers: AtomicUsize::new(0),
         known_peers: AtomicUsize::new(0),
@@ -246,6 +250,7 @@ async fn run(
         piece_tx,
         have_tx,
         uploaded: stats.uploaded.clone(),
+        downloaded: stats.downloaded.clone(),
         limits,
         peer_map: stats.peer_map.clone(),
         pex_tx: peers_tx.clone(),
@@ -323,6 +328,7 @@ async fn run(
     let mut last_resume_save = Instant::now();
     let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut choker = Choker::default();
 
     let save = |have_snapshot: Vec<bool>| {
         let (st, hash, dir) = (storage.clone(), t.info_hash, out_dir.to_path_buf());
@@ -340,7 +346,6 @@ async fn run(
                 if sh.have[idx].load(Relaxed) || !writing.insert(idx) {
                     continue; // duplikat z końcówki
                 }
-                stats.downloaded.fetch_add(data.len() as u64, Relaxed);
                 if stats.state() == State::Connecting {
                     stats.set_state(State::Downloading);
                 }
@@ -431,7 +436,86 @@ async fn run(
                     });
                 }
                 stats.peers.store(n_active + incoming.load(Relaxed), Relaxed);
+                choker.tick(&stats.peer_map, sh.complete.load(Relaxed));
             }
+        }
+    }
+}
+
+/// Choker (BEP 3): wysyłamy tylko kilku peerom naraz, tym, od których najszybciej pobieramy
+/// (po pobraniu: którym najszybciej wysyłamy), plus jednemu losowanemu „na próbę”, żeby
+/// znaleźć lepszych. Wysyłanie do wszystkich naraz zapychało łącze w górę i dusiło pobieranie.
+#[derive(Default)]
+struct Choker {
+    last: Option<Instant>,
+    rounds: u32,
+    optimistic: Option<SocketAddr>,
+    /// Liczniki bajtów z poprzedniego przeliczenia: (pobrane, wysłane).
+    prev: HashMap<SocketAddr, (u64, u64)>,
+}
+
+impl Choker {
+    fn tick(&mut self, peers: &PeerMap, seeding: bool) {
+        let peers: Vec<(SocketAddr, Arc<peer::PeerStat>)> = peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(a, s)| (*a, s.clone()))
+            .collect();
+        let due = self.last.is_none_or(|t| t.elapsed() >= RECHOKE_EVERY);
+        if !due {
+            // Między przeliczeniami: wolny slot od razu dla nowego chętnego.
+            let used = peers
+                .iter()
+                .filter(|(_, s)| s.upload_slot.load(Relaxed) && s.interested.load(Relaxed))
+                .count();
+            let mut free = (UPLOAD_SLOTS + 1).saturating_sub(used);
+            for (_, s) in &peers {
+                if free == 0 {
+                    break;
+                }
+                if s.interested.load(Relaxed) && !s.upload_slot.load(Relaxed) {
+                    s.upload_slot.store(true, Relaxed);
+                    free -= 1;
+                }
+            }
+            return;
+        }
+        self.last = Some(Instant::now());
+        self.rounds = self.rounds.wrapping_add(1);
+
+        let mut prev = HashMap::new();
+        let mut ranked: Vec<(u64, SocketAddr)> = Vec::new();
+        for (addr, s) in &peers {
+            let now = (s.downloaded.load(Relaxed), s.uploaded.load(Relaxed));
+            let (pd, pu) = self.prev.get(addr).copied().unwrap_or(now);
+            prev.insert(*addr, now);
+            if s.interested.load(Relaxed) {
+                let score = if seeding {
+                    now.1.saturating_sub(pu)
+                } else {
+                    now.0.saturating_sub(pd)
+                };
+                ranked.push((score, *addr));
+            }
+        }
+        self.prev = prev;
+        ranked.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+        let mut chosen: HashSet<SocketAddr> = ranked.iter().take(UPLOAD_SLOTS).map(|&(_, a)| a).collect();
+
+        let rest: Vec<SocketAddr> = ranked.iter().skip(UPLOAD_SLOTS).map(|&(_, a)| a).collect();
+        let keep = self.optimistic.filter(|a| rest.contains(a));
+        self.optimistic = if keep.is_some() && !self.rounds.is_multiple_of(OPTIMISTIC_EVERY) {
+            keep
+        } else if rest.is_empty() {
+            None
+        } else {
+            Some(rest[rand::random_range(0..rest.len())])
+        };
+        chosen.extend(self.optimistic);
+
+        for (addr, s) in &peers {
+            s.upload_slot.store(chosen.contains(addr), Relaxed);
         }
     }
 }

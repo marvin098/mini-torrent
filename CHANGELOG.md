@@ -6,6 +6,15 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
 
 ### Zmienione
 
+- Szybsze pobieranie: kolejka żądań u peera rośnie z jego prędkością (16–256 bloków), a jedna
+  sesja pobiera do 4 części naraz, więc nie czeka na koniec bieżącej. Do 80 połączeń wychodzących
+  i 50 przychodzących.
+- Wysyłanie tylko do 4 najlepszych peerów plus jednego „na próbę” (choker) zamiast do wszystkich
+  chętnych; dane do wysłania czytane z dysku w tle, więc wysyłanie nie wstrzymuje pobierania.
+- Końcówka pobierania: gdy inny peer skończy tę samą część, żądania są anulowane (CANCEL).
+- Prędkość pobierania liczona z każdego odebranego bloku, a nie dopiero po całej sprawdzonej
+  części (koniec z „0 B/s” i szpilkami na wykresie przy dużych częściach).
+
 - Nowy wygląd GUI, dalej minimalistyczny: ciemny motyw z jednym kolorem akcentu, czcionki Inter
   i JetBrains Mono wbudowane w program, cienkie paski postępu i etykiety stanu.
 - Lista torrentów z filtrem (Wszystkie / Aktywne / Gotowe); szczegóły (mapa części, wykres
