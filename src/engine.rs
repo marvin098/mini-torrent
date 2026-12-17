@@ -1,10 +1,11 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::peer::{self, Limits, Shared};
+use crate::peer::{self, Limits, PeerMap, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker::{self, Event};
+use crate::{dht, nat};
 use anyhow::Result;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -58,6 +59,12 @@ pub struct Stats {
     pub listen_port: AtomicUsize,
     pub stop: AtomicBool,
     pub download_secs: Mutex<Option<f64>>,
+    /// Połączeni peery (do listy w GUI).
+    pub peer_map: PeerMap,
+    /// Które części mamy (do mapy części w GUI).
+    pub have_map: Mutex<Vec<bool>>,
+    /// Stan przekierowania portu na routerze (UPnP / NAT-PMP), do pokazania w GUI.
+    pub port_status: Mutex<String>,
     state: Mutex<State>,
 }
 
@@ -88,6 +95,9 @@ fn new_stats(state: State) -> Arc<Stats> {
         listen_port: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
         download_secs: Mutex::new(None),
+        peer_map: Arc::default(),
+        have_map: Mutex::new(Vec::new()),
+        port_status: Mutex::new(String::new()),
         state: Mutex::new(state),
     })
 }
@@ -108,6 +118,7 @@ pub fn idle(t: &Torrent, out_dir: &Path, wanted_files: &[bool]) -> Arc<Stats> {
     });
     stats.done_pieces.store(done, Relaxed);
     store_wanted(&stats, t, &sel.pieces);
+    *stats.have_map.lock().unwrap() = have;
     stats
 }
 
@@ -142,6 +153,7 @@ pub fn start(
                 r
             });
         s.peers.store(0, Relaxed);
+        s.peer_map.lock().unwrap().clear();
         s.set_state(match result {
             Ok(Outcome::Paused) => State::Paused,
             Ok(Outcome::Stopped) => State::Stopped,
@@ -159,8 +171,8 @@ async fn run(
     stats: Arc<Stats>,
     limits: Arc<Limits>,
 ) -> Result<Outcome> {
-    if t.trackers.is_empty() {
-        anyhow::bail!("torrent nie ma trackerów (DHT nie jest obsługiwane)");
+    if t.trackers.is_empty() && t.private {
+        anyhow::bail!("prywatny torrent bez trackerów — nie ma skąd wziąć peerów");
     }
     let n = t.pieces.len();
     let sel = t.select(wanted_files);
@@ -207,6 +219,7 @@ async fn run(
         }
     }
     stats.done_pieces.store(done_count, Relaxed);
+    *stats.have_map.lock().unwrap() = have.clone();
     let complete = done_count == target;
     stats.set_state(if complete {
         State::Seeding
@@ -234,6 +247,8 @@ async fn run(
         have_tx,
         uploaded: stats.uploaded.clone(),
         limits,
+        peer_map: stats.peer_map.clone(),
+        pex_tx: peers_tx.clone(),
     });
 
     // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
@@ -265,6 +280,39 @@ async fn run(
         .timeout(Duration::from_secs(15))
         .user_agent("mini-torrent/0.3")
         .build()?;
+
+    // --- Otwarcie portu na routerze, odnawiane co 30 min ---
+    let mapping: Arc<Mutex<Option<nat::Mapping>>> = Arc::default();
+    if port != 0 {
+        let (client, mapping, stats) = (client.clone(), mapping.clone(), stats.clone());
+        tokio::spawn(async move {
+            loop {
+                let status = match nat::map_port(&client, port).await {
+                    Ok(m) => {
+                        let s = format!("port {port} otwarty ({})", m.label());
+                        *mapping.lock().unwrap() = Some(m);
+                        s
+                    }
+                    Err(_) => format!("port {port}: router nie pozwolił go otworzyć (UPnP/NAT-PMP)"),
+                };
+                *stats.port_status.lock().unwrap() = status;
+                tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+            }
+        });
+    }
+
+    // --- DHT: dodatkowe źródło peerów (nie dla torrentów prywatnych) ---
+    if !t.private {
+        let (tx, hash, stats) = (peers_tx.clone(), t.info_hash, stats.clone());
+        tokio::spawn(async move {
+            loop {
+                let _ = dht::lookup(hash, tx.clone()).await;
+                // Mało peerów = szukaj częściej.
+                let wait = if stats.peers.load(Relaxed) < 10 { 60 } else { 300 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+        });
+    }
 
     let active: Arc<Mutex<HashSet<SocketAddr>>> = Arc::default();
     let mut pool: VecDeque<SocketAddr> = VecDeque::new();
@@ -304,6 +352,7 @@ async fn run(
                 let idx = res?;
                 writing.remove(&idx);
                 sh.have[idx].store(true, Relaxed);
+                stats.have_map.lock().unwrap()[idx] = true;
                 let _ = sh.have_tx.send(idx);
                 done_count += wanted[idx] as usize;
                 dirty = true;
@@ -329,6 +378,10 @@ async fn run(
             _ = tick.tick() => {
                 if stats.stop.load(Relaxed) {
                     save(snapshot(&sh)).await??;
+                    let m = mapping.lock().unwrap().take();
+                    if let Some(m) = m {
+                        nat::unmap_port(&client, &m, port).await;
+                    }
                     return Ok(if sh.complete.load(Relaxed) { Outcome::Stopped } else { Outcome::Paused });
                 }
                 if dirty && last_resume_save.elapsed() > RESUME_EVERY {
@@ -358,7 +411,7 @@ async fn run(
                     for url in t.trackers.clone() {
                         let (client, t, tx, pid) = (client.clone(), t.clone(), peers_tx.clone(), sh.peer_id);
                         tokio::spawn(async move {
-                            if let Ok(peers) = tracker::announce(&client, &url, &t, &pid, params).await {
+                            if let Ok(peers) = tracker::announce(&client, &url, &t.info_hash, &pid, params).await {
                                 let _ = tx.send(peers);
                             }
                         });
@@ -449,7 +502,7 @@ fn verify(st: &Storage, t: &Torrent, stats: &Stats) -> Result<Option<Vec<bool>>>
     Ok(Some(have.into_iter().map(|h| h.into_inner()).collect()))
 }
 
-fn make_peer_id() -> [u8; 20] {
+pub(crate) fn make_peer_id() -> [u8; 20] {
     use rand::RngExt;
     let mut id = *b"-MT0003-000000000000";
     let mut rng = rand::rng();
@@ -587,6 +640,14 @@ mod tests {
             "seeder nie wystartował: {:?}",
             seeder.state()
         );
+        // Metadane (BEP 9) od seedera — tak jak przy linku magnet.
+        let seed_addr: SocketAddr = format!("127.0.0.1:{}", seeder.listen_port.load(Relaxed))
+            .parse()
+            .unwrap();
+        let info = crate::magnet::from_peer(seed_addr, t.info_hash, make_peer_id())
+            .await
+            .unwrap();
+        assert_eq!(info, t.info_bytes);
         storage::delete_resume(&t.info_hash); // leecher ma zacząć od zera
         let leecher = start(t.clone(), leech_dir.clone(), vec![], limiter, || {});
         let l2 = leecher.clone();

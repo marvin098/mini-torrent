@@ -6,7 +6,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bencode;
+mod dht;
 mod engine;
+mod magnet;
+mod mse;
+mod nat;
 mod peer;
 mod storage;
 mod torrent;
@@ -15,8 +19,9 @@ mod tracker;
 use eframe::egui::{self, Color32, RichText, Stroke};
 use engine::{State, Stats};
 use peer::Limits;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
@@ -28,7 +33,24 @@ const ACCENT: Color32 = Color32::from_rgb(222, 165, 132); // pobieranie — rdza
 const UPLOAD: Color32 = Color32::from_rgb(120, 170, 230); // wysyłanie — niebieski
 const DONE: Color32 = Color32::from_rgb(90, 180, 110);
 
+/// Port lokalny, na którym działająca kopia programu przyjmuje pliki od kolejnych uruchomień
+/// (dwuklik na .torrent przy otwartym oknie nie startuje drugiego programu).
+const INSTANCE_PORT: u16 = 47613;
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            // Program już działa: przekaż mu pliki i zakończ.
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT)) {
+                use std::io::Write;
+                let _ = s.write_all(format!("{}\n", args.join("\n")).as_bytes());
+                return Ok(());
+            }
+            None // port zajęty przez coś innego, działamy bez tego
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("mini-torrent")
@@ -44,8 +66,11 @@ fn main() -> eframe::Result {
             let mut app = App::new(cc.egui_ctx.clone());
             app.restore_session();
             // Plik podany jako argument ("Otwórz za pomocą…" albo upuszczony na ikonę .exe)
-            for arg in std::env::args().skip(1) {
-                app.add_torrent_file(Path::new(&arg));
+            for arg in &args {
+                app.open_arg(arg);
+            }
+            if let Some(l) = listener {
+                app.inbox = Some(listen_for_instances(l, cc.egui_ctx.clone()));
             }
             Ok(Box::new(app))
         }),
@@ -61,6 +86,10 @@ struct Download {
     down_history: VecDeque<f64>, // B/s, próbka co sekundę
     up_history: VecDeque<f64>,
     last_sample: (Instant, u64, u64),
+    /// Czeka w kolejce na wolne miejsce (limit aktywnych pobierań).
+    queued: bool,
+    /// Prędkości peerów: adres → (pobrane, wysłane, ⬇ B/s, ⬆ B/s).
+    peer_rates: HashMap<SocketAddr, (u64, u64, f64, f64)>,
 }
 
 impl Download {
@@ -73,6 +102,8 @@ impl Download {
             down_history: VecDeque::new(),
             up_history: VecDeque::new(),
             last_sample: (Instant::now(), 0, 0),
+            queued: false,
+            peer_rates: HashMap::new(),
         }
     }
 }
@@ -95,17 +126,38 @@ struct App {
     limits: Arc<Limits>,
     upload_limit_mb: f64,
     download_limit_mb: f64,
+    /// Ile torrentów może pobierać naraz (0 = bez limitu); seedowanie się nie liczy.
+    max_active: usize,
+    encryption: bool,
     saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
     awake: bool,
     picker: Option<FilePicker>,
+    /// Pliki przekazane przez kolejne uruchomienia programu.
+    inbox: Option<std::sync::mpsc::Receiver<String>>,
+    /// Torrenty, które właśnie się pobrały (do mignięcia paska zadań).
+    announced_done: std::collections::HashSet<[u8; 20]>,
+    info: Option<String>,
+    magnets: Vec<MagnetJob>,
+    /// Okno „Dodaj link magnet” (treść pola).
+    magnet_input: Option<String>,
 }
 
 enum Action {
     Remove(usize),
     Resume(usize),
     PickFiles(usize),
+    Unqueue(usize),
+}
+
+/// Link magnet, dla którego szukamy metadanych.
+struct MagnetJob {
+    magnet: magnet::Magnet,
+    out_dir: PathBuf,
+    status: Arc<std::sync::Mutex<String>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 }
 
 /// Okno wyboru plików: dla nowego torrenta (przed startem) albo dla istniejącego.
@@ -133,11 +185,18 @@ impl App {
             limits: Arc::new(Limits::default()),
             upload_limit_mb: 0.0,
             download_limit_mb: 0.0,
+            max_active: 3,
+            encryption: true,
             saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
             awake: false,
             picker: None,
+            inbox: None,
+            announced_done: Default::default(),
+            info: None,
+            magnets: Vec::new(),
+            magnet_input: None,
         };
         app.load_settings();
         app
@@ -147,10 +206,12 @@ impl App {
 
     fn settings_text(&self) -> String {
         format!(
-            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nsteady_refresh={}\n",
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nencryption={}\nsteady_refresh={}\n",
             self.out_dir.display(),
             self.upload_limit_mb,
             self.download_limit_mb,
+            self.max_active,
+            self.encryption,
             self.steady_refresh
         )
     }
@@ -165,6 +226,8 @@ impl App {
                     "out_dir" if Path::new(v).is_dir() => self.out_dir = PathBuf::from(v),
                     "upload_limit_mb" => self.upload_limit_mb = v.parse().unwrap_or(0.0),
                     "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
+                    "max_active" => self.max_active = v.parse().unwrap_or(3),
+                    "encryption" => self.encryption = v != "false",
                     "steady_refresh" => self.steady_refresh = v != "false",
                     _ => {}
                 }
@@ -185,7 +248,85 @@ impl App {
 
     fn add_torrent_file(&mut self, path: &Path) {
         match fs::read(path) {
-            Ok(data) => {
+            Ok(data) => self.open_torrent_bytes(data),
+            Err(e) => self.error = Some(format!("Nie udało się otworzyć {}: {e}", file_name(path))),
+        }
+    }
+
+    /// Dodaje link magnet: w tle szuka peerów i pobiera metadane, potem dodaje jak zwykły torrent.
+    fn add_magnet(&mut self, link: &str) {
+        self.error = None;
+        let m = match magnet::Magnet::parse(link) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(format!("Zły link magnet: {e:#}"));
+                return;
+            }
+        };
+        if let Some(d) = self.downloads.iter().find(|d| d.torrent.info_hash == m.info_hash) {
+            self.error = Some(format!("„{}” już jest na liście.", d.torrent.name));
+            return;
+        }
+        if self.magnets.iter().any(|j| j.magnet.info_hash == m.info_hash) {
+            return;
+        }
+        let status = Arc::new(std::sync::Mutex::new(String::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (m2, st, sp, ctx) = (m.clone(), status.clone(), stop.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    let r = rt.block_on(magnet::fetch(m2, sp, st));
+                    rt.shutdown_background();
+                    r
+                });
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.magnets.insert(
+            0,
+            MagnetJob {
+                magnet: m,
+                out_dir: self.out_dir.clone(),
+                status,
+                stop,
+                result: rx,
+            },
+        );
+    }
+
+    fn poll_magnets(&mut self) {
+        let mut finished = Vec::new();
+        self.magnets.retain(|j| match j.result.try_recv() {
+            Ok(r) => {
+                finished.push((r, j.out_dir.clone(), j.magnet.display_name()));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (r, out_dir, name) in finished {
+            match r {
+                Ok(data) => {
+                    let saved = std::mem::replace(&mut self.out_dir, out_dir);
+                    self.open_torrent_bytes(data);
+                    self.out_dir = saved;
+                }
+                Err(e) if e == "anulowano" => {}
+                Err(e) => self.error = Some(format!("Magnet „{name}”: {e}")),
+            }
+        }
+    }
+
+    /// Nowy torrent z bajtów pliku .torrent; dla wielu plików najpierw okno wyboru.
+    fn open_torrent_bytes(&mut self, data: Vec<u8>) {
+        {
+            {
                 // Torrent z wieloma plikami: najpierw okno wyboru plików.
                 match Torrent::from_bytes(&data) {
                     Ok(t) if t.files.iter().filter(|f| !f.pad).count() > 1 && !self.is_listed(&t) => {
@@ -202,7 +343,34 @@ impl App {
                     _ => self.add_torrent(&data, self.out_dir.clone(), true, Vec::new()),
                 }
             }
-            Err(e) => self.error = Some(format!("Nie udało się otworzyć {}: {e}", file_name(path))),
+        }
+    }
+
+    /// Argument z linii poleceń albo od drugiego uruchomienia: plik .torrent (lub link magnet).
+    fn open_arg(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return;
+        }
+        if arg.starts_with("magnet:") {
+            self.add_magnet(arg);
+        } else {
+            self.add_torrent_file(Path::new(arg));
+        }
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Mignięcie paska zadań, gdy któryś torrent skończył się pobierać.
+    fn notify_finished(&mut self) {
+        for d in &self.downloads {
+            let finished = d.stats.download_secs.lock().unwrap().is_some();
+            if finished && self.announced_done.insert(d.torrent.info_hash) {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                self.info = Some(format!("✔ Pobrano „{}”.", d.torrent.name));
+            }
         }
     }
 
@@ -212,6 +380,7 @@ impl App {
 
     fn add_torrent(&mut self, data: &[u8], out_dir: PathBuf, start: bool, wanted: Vec<bool>) {
         self.error = None;
+        self.info = None;
         let t = match Torrent::from_bytes(data) {
             Ok(t) => Arc::new(t),
             Err(e) => {
@@ -233,12 +402,17 @@ impl App {
         }
         // Kopia .torrent w danych aplikacji — żeby po restarcie wszystko wróciło samo.
         let _ = fs::create_dir_all(torrents_dir()).and_then(|_| fs::write(saved_torrent(&t.info_hash), data));
-        let stats = if start {
+        let idle = engine::idle(&t, &out_dir, &wanted);
+        let finished = idle.state() == State::Stopped; // seedowanie nie czeka w kolejce
+        let queue = start && !finished && self.queue_full();
+        let stats = if start && !queue {
             self.spawn(&t, &out_dir, &wanted)
         } else {
-            engine::idle(&t, &out_dir, &wanted)
+            idle
         };
-        self.downloads.insert(0, Download::new(t, out_dir, wanted, stats));
+        let mut d = Download::new(t, out_dir, wanted, stats);
+        d.queued = queue;
+        self.downloads.insert(0, d);
         self.save_session();
     }
 
@@ -253,12 +427,76 @@ impl App {
         )
     }
 
+    fn active_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|d| {
+                !d.stats.stop.load(Relaxed)
+                    && matches!(
+                        d.stats.state(),
+                        State::Checking | State::Connecting | State::Downloading
+                    )
+            })
+            .count()
+    }
+
+    fn queue_full(&self) -> bool {
+        self.max_active > 0 && self.active_count() >= self.max_active
+    }
+
+    /// Uruchamia torrenty z kolejki, gdy zwolni się miejsce (najstarsze najpierw).
+    fn run_queue(&mut self) {
+        if self.closing.is_some() {
+            return;
+        }
+        while !self.queue_full() {
+            let Some(i) = self.downloads.iter().rposition(|d| d.queued) else {
+                break;
+            };
+            self.resume(i);
+        }
+    }
+
     fn resume(&mut self, i: usize) {
         let d = &self.downloads[i];
         let (t, dir, wanted) = (d.torrent.clone(), d.out_dir.clone(), d.wanted.clone());
         let stats = self.spawn(&t, &dir, &wanted);
         self.downloads[i] = Download::new(t, dir, wanted, stats);
         self.save_session();
+    }
+
+    fn magnet_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = &mut self.magnet_input else {
+            return;
+        };
+        let mut open = true;
+        let mut add = false;
+        egui::Window::new("Dodaj link magnet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("magnet:?xt=urn:btih:…")
+                        .desired_width(420.0),
+                );
+                r.request_focus();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    ui.weak("Metadane pobiorą się od peerów (trackery z linku + DHT).");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        add = ui.button("Dodaj").clicked() || enter;
+                    });
+                });
+            });
+        if add {
+            let link = self.magnet_input.take().unwrap_or_default();
+            self.add_magnet(&link);
+        } else if !open {
+            self.magnet_input = None;
+        }
     }
 
     /// Okno wyboru plików (jeśli otwarte).
@@ -271,6 +509,7 @@ impl App {
             .collapsible(false)
             .resizable(true)
             .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -340,7 +579,7 @@ impl App {
     fn save_session(&self) {
         let mut out = String::new();
         for d in self.downloads.iter().rev() {
-            let running = d.stats.state().is_running() && !d.stats.stop.load(Relaxed);
+            let running = d.queued || (d.stats.state().is_running() && !d.stats.stop.load(Relaxed));
             let wanted: String = d.wanted.iter().map(|&w| if w { '1' } else { '0' }).collect();
             out += &format!(
                 "{}\t{}\t{}\t{}\n",
@@ -396,6 +635,23 @@ impl App {
                     }
                 }
             }
+            let secs = elapsed.as_secs_f64();
+            let peers = d.stats.peer_map.lock().unwrap();
+            let old = std::mem::take(&mut d.peer_rates);
+            for (addr, st) in peers.iter() {
+                let (pd, pu) = (st.downloaded.load(Relaxed), st.uploaded.load(Relaxed));
+                let (od, ou) = old.get(addr).map_or((pd, pu), |o| (o.0, o.1));
+                d.peer_rates.insert(
+                    *addr,
+                    (
+                        pd,
+                        pu,
+                        pd.saturating_sub(od) as f64 / secs,
+                        pu.saturating_sub(ou) as f64 / secs,
+                    ),
+                );
+            }
+            drop(peers);
             d.last_sample = (Instant::now(), down, up);
         }
     }
@@ -452,7 +708,33 @@ impl eframe::App for App {
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
+        let incoming: Vec<String> = self
+            .inbox
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for arg in incoming {
+            self.open_arg(&arg);
+        }
+        // Ctrl+V z linkiem magnet w dowolnym miejscu okna.
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Paste(t) if t.trim_start().starts_with("magnet:") => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if self.magnet_input.is_none() {
+            for t in pasted {
+                self.add_magnet(&t);
+            }
+        }
+        self.poll_magnets();
         self.sample_speeds();
+        self.notify_finished();
+        self.run_queue();
         self.update_keep_awake();
         self.limits
             .up
@@ -462,6 +744,7 @@ impl eframe::App for App {
             .down
             .bytes_per_sec
             .store((self.download_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.limits.encryption.store(self.encryption, Relaxed);
         self.save_settings_if_changed();
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
@@ -477,6 +760,30 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("mini-torrent").color(ACCENT).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    #[cfg(windows)]
+                    if ui
+                        .button("🔗")
+                        .on_hover_text("Otwieraj pliki .torrent i linki magnet w mini-torrent")
+                        .clicked()
+                    {
+                        match register_file_types() {
+                            Ok(()) => {
+                                self.info = Some(
+                                    "Gotowe. Jeśli Windows dalej otwiera .torrent czymś innym: \
+                                     PPM na pliku → Otwórz za pomocą → mini-torrent → Zawsze."
+                                        .into(),
+                                )
+                            }
+                            Err(e) => self.error = Some(format!("Nie udało się ustawić skojarzeń: {e}")),
+                        }
+                    }
+                    if ui
+                        .button("🧲 Magnet…")
+                        .on_hover_text("Dodaj link magnet (albo po prostu wciśnij Ctrl+V w oknie)")
+                        .clicked()
+                    {
+                        self.magnet_input = Some(String::new());
+                    }
                     if ui.button("➕ Dodaj .torrent…").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("Torrent", &["torrent"])
@@ -496,13 +803,26 @@ impl eframe::App for App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Limit pobierania:");
                 limit_field(ui, &mut self.download_limit_mb)
                     .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
                 ui.label("wysyłania:");
                 limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
                     "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
+                );
+                ui.separator();
+                ui.label("Naraz:");
+                ui.add(
+                    egui::DragValue::new(&mut self.max_active)
+                        .range(0..=50)
+                        .custom_formatter(|v, _| if v < 1.0 { "∞".into() } else { format!("{v:.0}") }),
+                )
+                .on_hover_text("Ile torrentów pobiera jednocześnie; reszta czeka w kolejce. 0 = bez limitu.");
+                ui.separator();
+                ui.checkbox(&mut self.encryption, "Szyfrowanie").on_hover_text(
+                    "Szyfruje połączenia z peerami (MSE/PE), gdy druga strona to obsługuje. \
+                     Pomaga, gdy dostawca internetu spowalnia torrenty.",
                 );
                 ui.separator();
                 ui.checkbox(&mut self.steady_refresh, "Stałe odświeżanie")
@@ -512,17 +832,23 @@ impl eframe::App for App {
             });
             if let Some(err) = &self.error {
                 ui.colored_label(Color32::from_rgb(230, 90, 90), err);
+            } else if let Some(info) = &self.info {
+                ui.colored_label(DONE, info);
             }
             ui.add_space(6.0);
         });
 
         let mut action = None;
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.downloads.is_empty() || hovering {
+            if (self.downloads.is_empty() && self.magnets.is_empty()) || hovering {
                 drop_zone(ui, hovering);
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
+                for j in &self.magnets {
+                    magnet_card(ui, j);
+                    ui.add_space(8.0);
+                }
                 for (i, d) in self.downloads.iter().enumerate() {
                     if let Some(a) = download_card(ui, i, d) {
                         action = Some(a);
@@ -534,6 +860,10 @@ impl eframe::App for App {
         match action {
             Some(Action::Remove(i)) => self.remove(i),
             Some(Action::Resume(i)) => self.resume(i),
+            Some(Action::Unqueue(i)) => {
+                self.downloads[i].queued = false;
+                self.save_session();
+            }
             Some(Action::PickFiles(i)) => {
                 let d = &self.downloads[i];
                 let mut wanted = d.wanted.clone();
@@ -547,6 +877,7 @@ impl eframe::App for App {
             None => {}
         }
         self.file_picker(&ctx);
+        self.magnet_window(&ctx);
     }
 }
 
@@ -643,13 +974,18 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                         {
                             action = Some(Action::Remove(i));
                         }
-                        let label = if state == State::Stopped {
+                        let label = if d.queued {
+                            "▶ Start teraz"
+                        } else if state == State::Stopped {
                             "▶ Seeduj"
                         } else {
                             "▶ Wznów"
                         };
                         if ui.button(label).clicked() {
                             action = Some(Action::Resume(i));
+                        }
+                        if d.queued && ui.button("✕ Z kolejki").clicked() {
+                            action = Some(Action::Unqueue(i));
                         }
                     }
                     if multi
@@ -698,13 +1034,18 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
             let peers = d.stats.peers.load(Relaxed);
             let up_part = format!("⬆ {}/s · wysłano {}", human(up as u64), human(uploaded));
             let status = match &state {
+                _ if d.queued => "⏳ W kolejce: ruszy, gdy skończy się któreś z pobierań.".into(),
                 State::Checking => {
                     "Sprawdzam, co już jest pobrane (pierwsze wznowienie trwa chwilę)…".to_string()
                 }
                 State::Connecting => {
                     let known = d.stats.known_peers.load(Relaxed);
                     if known == 0 {
-                        format!("Łączenie z trackerami ({})…", t.trackers.len())
+                        if t.private {
+                            format!("Łączenie z trackerami ({})…", t.trackers.len())
+                        } else {
+                            format!("Szukanie peerów (trackery: {}, DHT)…", t.trackers.len())
+                        }
                     } else {
                         format!("Łączenie z peerami (znanych: {known})…")
                     }
@@ -741,8 +1082,132 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
             if !d.down_history.is_empty() && state.is_running() {
                 speed_chart(ui, &d.down_history, &d.up_history);
             }
+            egui::CollapsingHeader::new("Szczegóły")
+                .id_salt(t.info_hash)
+                .show(ui, |ui| details(ui, d, state.is_running()));
         });
     action
+}
+
+fn magnet_card(ui: &mut egui::Ui, j: &MagnetJob) {
+    egui::Frame::group(ui.style())
+        .corner_radius(8.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("🧲 {}", j.magnet.display_name()))
+                        .strong()
+                        .size(15.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let stopping = j.stop.load(Relaxed);
+                    if ui.add_enabled(!stopping, egui::Button::new("✕ Anuluj")).clicked() {
+                        j.stop.store(true, Relaxed);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(j.status.lock().unwrap().as_str());
+            });
+        });
+}
+
+/// Mapa części i lista peerów.
+fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
+    let t = &d.torrent;
+    ui.label(format!(
+        "{} części po {} · plików: {} · trackerów: {}",
+        t.pieces.len(),
+        human(t.piece_length),
+        t.files.iter().filter(|f| !f.pad).count(),
+        t.trackers.len()
+    ));
+    let port = d.stats.port_status.lock().unwrap().clone();
+    if running && !port.is_empty() {
+        ui.weak(port);
+    }
+    piece_map(ui, &d.stats.have_map.lock().unwrap());
+    if !running {
+        return;
+    }
+    let peers = d.stats.peer_map.lock().unwrap();
+    if peers.is_empty() {
+        ui.weak("Brak połączonych peerów.");
+        return;
+    }
+    let mut rows: Vec<_> = peers.iter().collect();
+    let rate = |a: &SocketAddr| d.peer_rates.get(a).map_or((0.0, 0.0), |r| (r.2, r.3));
+    rows.sort_by(|a, b| {
+        let (ra, rb) = (rate(a.0), rate(b.0));
+        (rb.0 + rb.1).total_cmp(&(ra.0 + ra.1))
+    });
+    let n = t.pieces.len().max(1) as f32;
+    egui::ScrollArea::vertical()
+        .id_salt(("peers", t.info_hash))
+        .max_height(180.0)
+        .show(ui, |ui| {
+            egui::Grid::new(("peer_grid", t.info_hash))
+                .striped(true)
+                .num_columns(6)
+                .show(ui, |ui| {
+                    for h in ["Adres", "Klient", "Ma", "⬇", "⬆", ""] {
+                        ui.strong(h);
+                    }
+                    ui.end_row();
+                    for (addr, st) in rows {
+                        let (dr, ur) = rate(addr);
+                        ui.monospace(addr.to_string());
+                        ui.label(st.client.lock().unwrap().as_str());
+                        ui.label(format!("{:.0}%", st.pieces.load(Relaxed) as f32 / n * 100.0));
+                        ui.label(format!("{}/s", human(dr as u64)));
+                        ui.label(format!("{}/s", human(ur as u64)));
+                        let mut flags = Vec::new();
+                        if st.incoming.load(Relaxed) {
+                            flags.push("przych.");
+                        }
+                        if st.choking.load(Relaxed) {
+                            flags.push("dławi");
+                        }
+                        if st.encrypted.load(Relaxed) {
+                            flags.push("🔒");
+                        }
+                        ui.weak(flags.join(", "));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// Pasek z kolorem każdego fragmentu: im więcej pobranych części w fragmencie, tym jaśniej.
+fn piece_map(ui: &mut egui::Ui, have: &[bool]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    if have.is_empty() {
+        return;
+    }
+    let cols = (rect.width() as usize).clamp(1, have.len());
+    let w = rect.width() / cols as f32;
+    for c in 0..cols {
+        let (a, b) = (
+            c * have.len() / cols,
+            ((c + 1) * have.len() / cols).max(c * have.len() / cols + 1),
+        );
+        let got = have[a..b].iter().filter(|&&h| h).count();
+        if got == 0 {
+            continue;
+        }
+        let f = got as f32 / (b - a) as f32;
+        let x = rect.left() + c as f32 * w;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w + 0.5, rect.bottom())),
+            0.0,
+            ACCENT.gamma_multiply(0.35 + 0.65 * f),
+        );
+    }
 }
 
 /// Wykres prędkości z ostatniej minuty: pobieranie (rdzawy) i wysyłanie (niebieski).
@@ -795,6 +1260,70 @@ fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
 }
 
 // ---------- pomocnicze ----------
+
+/// Odbiera ścieżki od kolejnych uruchomień programu (po jednej w linii).
+fn listen_for_instances(l: std::net::TcpListener, ctx: egui::Context) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        for s in l.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut text = String::new();
+            let _ = s.take(64 * 1024).read_to_string(&mut text);
+            for line in text.lines() {
+                let _ = tx.send(line.to_string());
+            }
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// Rejestruje program jako domyślny dla plików .torrent i linków magnet (tylko dla
+/// bieżącego użytkownika, bez uprawnień administratora).
+#[cfg(windows)]
+fn register_file_types() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format!("\"{}\" \"%1\"", exe.display());
+    let icon = format!("\"{}\",0", exe.display());
+    let c = r"HKCU\Software\Classes";
+    let entries: [(String, &str, &str); 7] = [
+        (format!(r"{c}\.torrent"), "", "mini-torrent.torrent"),
+        (format!(r"{c}\mini-torrent.torrent"), "", "Plik torrent"),
+        (format!(r"{c}\mini-torrent.torrent\DefaultIcon"), "", &icon),
+        (format!(r"{c}\mini-torrent.torrent\shell\open\command"), "", &cmd),
+        (format!(r"{c}\magnet"), "", "URL:Magnet link"),
+        (format!(r"{c}\magnet"), "URL Protocol", ""),
+        (format!(r"{c}\magnet\shell\open\command"), "", &cmd),
+    ];
+    for (key, name, value) in entries {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("reg");
+        c.args(["add", &key, "/f", "/t", "REG_SZ", "/d", value]);
+        if name.is_empty() {
+            c.arg("/ve");
+        } else {
+            c.args(["/v", name]);
+        }
+        let out = c
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| e.to_string())?; // bez okna konsoli
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+    }
+    // Powiadom Eksplorator o zmianie skojarzeń.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SHChangeNotify(
+            windows_sys::Win32::UI::Shell::SHCNE_ASSOCCHANGED as i32,
+            windows_sys::Win32::UI::Shell::SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+    Ok(())
+}
 
 fn app_dir() -> PathBuf {
     dirs::data_local_dir()

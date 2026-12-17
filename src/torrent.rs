@@ -20,6 +20,10 @@ pub struct Torrent {
     pub pieces: Vec<[u8; 20]>,
     pub files: Vec<FileEntry>,
     pub total_length: u64,
+    /// Surowe bajty sekcji "info" (wysyłamy je innym przez ut_metadata, BEP 9).
+    pub info_bytes: Vec<u8>,
+    /// Torrent prywatny (BEP 27): tylko trackery, bez DHT i PEX.
+    pub private: bool,
 }
 
 impl Torrent {
@@ -106,7 +110,10 @@ impl Torrent {
         let mut seen = std::collections::HashSet::new();
         trackers.retain(|t| seen.insert(t.clone()));
 
+        let private = info.get("private").and_then(Value::as_int) == Some(1);
         Ok(Torrent {
+            info_bytes: info_raw.to_vec(),
+            private,
             name,
             trackers,
             info_hash,

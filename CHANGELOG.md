@@ -2,6 +2,32 @@
 
 Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/).
 
+## [Unreleased]
+
+### Dodane
+
+- Linki magnet (Ctrl+V lub przycisk „Magnet…”), pobieranie metadanych od peerów (BEP 9).
+- DHT (BEP 5, tryb tylko-klient) i PEX (BEP 11) jako dodatkowe źródła peerów; torrenty bez
+  trackerów działają. Torrenty prywatne (BEP 27) używają wyłącznie trackerów.
+- Szyfrowanie połączeń MSE/PE z powrotem do zwykłego połączenia.
+- UPnP IGD i NAT-PMP: automatyczne otwieranie portu na routerze.
+- Wybór plików do pobrania w torrentach wieloplikowych.
+- Kolejka pobierań (ustawienie „Naraz”), panel „Szczegóły” z mapą części i listą peerów.
+- Limit prędkości pobierania; ustawienia zapamiętywane w `settings.txt`.
+- Sprawdzanie wolnego miejsca przed startem i czytelny komunikat przy pełnym dysku.
+- Windows: jedna kopia programu, skojarzenie `.torrent` i `magnet:`, mignięcie paska zadań
+  po zakończeniu pobierania.
+- Test end-to-end: lokalny tracker, seeder i leecher (także szyfrowanie i metadane).
+
+### Zmienione
+
+- Wybór części: najpierw najrzadsze wśród peerów (rarest-first).
+- Zapis na dysk w osobnym wątku, żeby wolny dysk nie hamował sieci.
+
+### Naprawione
+
+- Przepełnienie `begin + len` przy złośliwym żądaniu od peera.
+
 ## [0.2.0] - 2026-12-17
 
 Zmiany od pierwszego commita (wersja 0.1.0).

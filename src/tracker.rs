@@ -1,7 +1,6 @@
 //! Komunikacja z trackerami: HTTP(S) oraz UDP (BEP 15).
 
 use crate::bencode::{self, Value};
-use crate::torrent::Torrent;
 use anyhow::{bail, Context, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -27,14 +26,14 @@ pub struct Params {
 pub async fn announce(
     client: &reqwest::Client,
     url: &str,
-    t: &Torrent,
+    info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     p: Params,
 ) -> Result<Vec<SocketAddr>> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        http_announce(client, url, t, peer_id, p).await
+        http_announce(client, url, info_hash, peer_id, p).await
     } else if url.starts_with("udp://") {
-        udp_announce(url, t, peer_id, p).await
+        udp_announce(url, info_hash, peer_id, p).await
     } else {
         bail!("nieobsługiwany typ trackera: {url}")
     }
@@ -43,7 +42,7 @@ pub async fn announce(
 async fn http_announce(
     client: &reqwest::Client,
     url: &str,
-    t: &Torrent,
+    info_hash: &[u8; 20],
     peer_id: &[u8; 20],
     p: Params,
 ) -> Result<Vec<SocketAddr>> {
@@ -55,7 +54,7 @@ async fn http_announce(
     };
     let full = format!(
         "{url}{sep}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=80{event}",
-        percent_encode(&t.info_hash),
+        percent_encode(info_hash),
         percent_encode(peer_id),
         p.port,
         p.uploaded,
@@ -86,7 +85,12 @@ async fn http_announce(
     Ok(peers)
 }
 
-async fn udp_announce(url: &str, t: &Torrent, peer_id: &[u8; 20], p: Params) -> Result<Vec<SocketAddr>> {
+async fn udp_announce(
+    url: &str,
+    info_hash: &[u8; 20],
+    peer_id: &[u8; 20],
+    p: Params,
+) -> Result<Vec<SocketAddr>> {
     let u = url::Url::parse(url)?;
     let host = u.host_str().context("brak hosta")?;
     let tport = u.port().context("brak portu trackera UDP")?;
@@ -116,7 +120,7 @@ async fn udp_announce(url: &str, t: &Torrent, peer_id: &[u8; 20], p: Params) -> 
     req.extend(conn_id.to_be_bytes());
     req.extend(1u32.to_be_bytes()); // action = announce
     req.extend(tid.to_be_bytes());
-    req.extend(t.info_hash);
+    req.extend(info_hash);
     req.extend(peer_id);
     req.extend(p.downloaded.to_be_bytes());
     req.extend(p.left.to_be_bytes());
@@ -163,7 +167,7 @@ async fn udp_roundtrip(sock: &UdpSocket, req: &[u8], tid: u32) -> Result<Vec<u8>
     bail!("tracker UDP nie odpowiada")
 }
 
-fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
+pub(crate) fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
     b.as_chunks::<6>()
         .0
         .iter()
@@ -175,7 +179,7 @@ fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
         .collect()
 }
 
-fn parse_compact_v6(b: &[u8]) -> Vec<SocketAddr> {
+pub(crate) fn parse_compact_v6(b: &[u8]) -> Vec<SocketAddr> {
     b.as_chunks::<18>()
         .0
         .iter()

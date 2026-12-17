@@ -1,4 +1,4 @@
-//! Minimalny parser formatu bencode (używanego w plikach .torrent i odpowiedziach trackerów).
+//! Minimalny parser i koder formatu bencode (pliki .torrent, trackery, DHT, rozszerzenia).
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
@@ -39,10 +39,61 @@ impl Value {
             _ => None,
         }
     }
+
+    /// Słownik z par (klucz, wartość).
+    pub fn dict<'a>(items: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
+        Value::Dict(
+            items
+                .into_iter()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v))
+                .collect(),
+        )
+    }
+
+    pub fn bytes(b: impl AsRef<[u8]>) -> Value {
+        Value::Bytes(b.as_ref().to_vec())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out);
+        out
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Int(i) => out.extend(format!("i{i}e").bytes()),
+            Value::Bytes(b) => {
+                out.extend(format!("{}:", b.len()).bytes());
+                out.extend_from_slice(b);
+            }
+            Value::List(l) => {
+                out.push(b'l');
+                l.iter().for_each(|v| v.encode_into(out));
+                out.push(b'e');
+            }
+            Value::Dict(d) => {
+                out.push(b'd'); // BTreeMap = klucze posortowane, jak wymaga bencode
+                for (k, v) in d {
+                    Value::Bytes(k.clone()).encode_into(out);
+                    v.encode_into(out);
+                }
+                out.push(b'e');
+            }
+        }
+    }
 }
 
 pub fn decode(data: &[u8]) -> Result<Value> {
     Parser { data, pos: 0 }.parse()
+}
+
+/// Dekoduje jedną wartość z początku `data`; zwraca ją i liczbę zużytych bajtów
+/// (np. w ut_metadata po słowniku idą surowe dane).
+pub fn decode_prefix(data: &[u8]) -> Result<(Value, usize)> {
+    let mut p = Parser { data, pos: 0 };
+    let v = p.parse()?;
+    Ok((v, p.pos))
 }
 
 /// Zwraca surowe bajty wartości pod kluczem `key` w słowniku najwyższego poziomu.
@@ -135,6 +186,19 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_roundtrip() {
+        let v = Value::dict([
+            ("b", Value::Int(-3)),
+            ("a", Value::List(vec![Value::bytes("xy"), Value::Int(0)])),
+        ]);
+        let enc = v.encode();
+        assert_eq!(enc, b"d1:al2:xyi0ee1:bi-3ee");
+        let (back, used) = decode_prefix(&[enc.as_slice(), b"rest"].concat()).unwrap();
+        assert_eq!(used, enc.len());
+        assert_eq!(back.encode(), enc);
+    }
 
     #[test]
     fn parses_nested() {
