@@ -178,6 +178,8 @@ pub enum Icon {
     ChevronRight,
     Download,
     Lock,
+    /// Linia „tętna” — stan roju (seedy i leechy).
+    Pulse,
 }
 
 pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -294,6 +296,16 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 (8.4, 3.0),
                 (9.0, 4.5),
                 (9.0, 6.5),
+            ]));
+        }
+        Icon::Pulse => {
+            p.add(poly(&[
+                (1.0, 7.5),
+                (4.0, 7.5),
+                (5.5, 3.5),
+                (8.2, 11.0),
+                (9.8, 7.5),
+                (13.0, 7.5),
             ]));
         }
         Icon::ChevronRight => {

@@ -5,6 +5,7 @@ use crate::bencode::{self, Value};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -30,6 +31,10 @@ fn distance(a: &NodeId, b: &NodeId) -> NodeId {
 /// Jedno wyszukiwanie: wysyła znalezionych peerów do `out` partiami, kończy się po
 /// kilkunastu sekundach albo gdy najbliższe węzły nie mają już nic nowego.
 pub async fn lookup(info_hash: [u8; 20], out: mpsc::UnboundedSender<Vec<SocketAddr>>) -> Result<usize> {
+    lookup_from(info_hash, bootstrap().await, out, None).await
+}
+
+async fn bootstrap() -> Vec<SocketAddr> {
     let mut start = Vec::new();
     for host in BOOTSTRAP {
         if let Ok(Ok(addrs)) =
@@ -38,13 +43,67 @@ pub async fn lookup(info_hash: [u8; 20], out: mpsc::UnboundedSender<Vec<SocketAd
             start.extend(addrs.filter(SocketAddr::is_ipv4));
         }
     }
-    lookup_from(info_hash, start, out).await
+    start
+}
+
+/// Bity filtrów Blooma z BEP 33 (256 bajtów, 2 funkcje skrótu).
+const BLOOM_BITS: f64 = 2048.0;
+
+/// Wynik „DHT scrape” (BEP 33): ile węzłów odpowiedziało, ilu peerów znaleźliśmy
+/// i połączone filtry Blooma seedów/leechów, z których szacujemy liczebność roju.
+#[derive(Clone, Debug)]
+pub struct DhtScrape {
+    pub running: bool,
+    pub nodes: usize,
+    pub peers: usize,
+    seeds_bf: [u8; 256],
+    leech_bf: [u8; 256],
+    /// Ile odpowiedzi zawierało filtry (0 = brak danych do szacunku).
+    pub bloom_replies: usize,
+}
+
+impl Default for DhtScrape {
+    fn default() -> Self {
+        DhtScrape {
+            running: true,
+            nodes: 0,
+            peers: 0,
+            seeds_bf: [0; 256],
+            leech_bf: [0; 256],
+            bloom_replies: 0,
+        }
+    }
+}
+
+impl DhtScrape {
+    pub fn seeds(&self) -> Option<u32> {
+        (self.bloom_replies > 0).then(|| bloom_estimate(&self.seeds_bf))
+    }
+    pub fn leechers(&self) -> Option<u32> {
+        (self.bloom_replies > 0).then(|| bloom_estimate(&self.leech_bf))
+    }
+}
+
+/// Szacunek liczby elementów w filtrze (wzór z BEP 33).
+fn bloom_estimate(bf: &[u8; 256]) -> u32 {
+    let zeros = bf.iter().map(|b| b.count_zeros()).sum::<u32>().max(1) as f64;
+    let c = (zeros / BLOOM_BITS).ln() / (2.0 * (1.0 - 1.0 / BLOOM_BITS).ln());
+    c.round().max(0.0) as u32
+}
+
+/// Jedno wyszukiwanie z prośbą o filtry BEP 33; wynik na bieżąco w `state`.
+pub async fn scrape(info_hash: [u8; 20], state: Arc<Mutex<DhtScrape>>) -> Result<()> {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let r = lookup_from(info_hash, bootstrap().await, tx, Some(state.clone())).await;
+    state.lock().unwrap().running = false;
+    r.map(|_| ())
 }
 
 async fn lookup_from(
     info_hash: [u8; 20],
     bootstrap: Vec<SocketAddr>,
     out: mpsc::UnboundedSender<Vec<SocketAddr>>,
+    scrape: Option<Arc<Mutex<DhtScrape>>>,
 ) -> Result<usize> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     let my_id: NodeId = rand::random();
@@ -79,18 +138,19 @@ async fn lookup_from(
             queried.insert(addr);
             next_tid = next_tid.wrapping_add(1);
             let tid = next_tid.to_be_bytes();
+            let mut args = vec![
+                ("id", Value::bytes(my_id)),
+                ("info_hash", Value::bytes(info_hash)),
+            ];
+            if scrape.is_some() {
+                args.push(("scrape", Value::Int(1)));
+            }
             let q = Value::dict([
                 ("t", Value::bytes(tid)),
                 ("y", Value::bytes("q")),
                 ("q", Value::bytes("get_peers")),
                 ("ro", Value::Int(1)),
-                (
-                    "a",
-                    Value::dict([
-                        ("id", Value::bytes(my_id)),
-                        ("info_hash", Value::bytes(info_hash)),
-                    ]),
-                ),
+                ("a", Value::dict(args)),
             ]);
             if sock.send_to(&q.encode(), addr).await.is_ok() {
                 pending.insert(tid, (addr, Instant::now()));
@@ -118,6 +178,17 @@ async fn lookup_from(
         }
         pending.remove(&tid);
         let Some(r) = msg.get("r") else { continue };
+        if let Some(st) = &scrape {
+            let mut st = st.lock().unwrap();
+            st.nodes += 1;
+            let sd = r.get("BFsd").and_then(Value::as_bytes).filter(|b| b.len() == 256);
+            let pe = r.get("BFpe").and_then(Value::as_bytes).filter(|b| b.len() == 256);
+            if let (Some(sd), Some(pe)) = (sd, pe) {
+                st.bloom_replies += 1;
+                st.seeds_bf.iter_mut().zip(sd).for_each(|(a, b)| *a |= b);
+                st.leech_bf.iter_mut().zip(pe).for_each(|(a, b)| *a |= b);
+            }
+        }
 
         // Węzeł odpowiedział: zapisz go z prawdziwym id, żeby sortowanie miało sens.
         if let Some(id) = r
@@ -159,6 +230,9 @@ async fn lookup_from(
                 })
                 .filter(|a| a.port() != 0 && seen_peers.insert(*a))
                 .collect();
+            if let Some(st) = &scrape {
+                st.lock().unwrap().peers = seen_peers.len();
+            }
             if !fresh.is_empty() && out.send(fresh).is_err() {
                 break; // torrent zatrzymany
             }
@@ -178,6 +252,25 @@ mod tests {
         b[19] = 5;
         assert_eq!(distance(&a, &b)[19], 5);
         assert_eq!(distance(&b, &b), [0; 20]);
+    }
+
+    /// Filtr z BEP 33 z wstawionymi 256 adresami (bity ustawione jak w przykładzie z BEP-a)
+    /// daje szacunek bliski 256.
+    #[test]
+    fn bloom_estimate_close() {
+        use sha1::{Digest, Sha1};
+        let mut bf = [0u8; 256];
+        for i in 0..256u32 {
+            let ip = [10, 0, (i >> 8) as u8, i as u8];
+            let h = Sha1::digest(ip);
+            for k in [0, 2] {
+                let idx = (h[k] as usize | (h[k + 1] as usize) << 8) % 2048;
+                bf[idx / 8] |= 1 << (idx % 8);
+            }
+        }
+        let est = bloom_estimate(&bf);
+        assert!((230..=280).contains(&est), "{est}");
+        assert_eq!(bloom_estimate(&[0; 256]), 0);
     }
 
     /// Udawany węzeł DHT na 127.0.0.1 odpowiada listą peerów.
@@ -209,7 +302,7 @@ mod tests {
             }
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let found = lookup_from([9; 20], vec![node_addr], tx).await.unwrap();
+        let found = lookup_from([9; 20], vec![node_addr], tx, None).await.unwrap();
         assert_eq!(found, 1);
         assert_eq!(rx.recv().await.unwrap(), vec!["1.2.3.4:6881".parse().unwrap()]);
     }

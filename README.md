@@ -13,6 +13,7 @@ Jeden plik `.exe`, bez instalatora i bez runtime'u.
 
 - Drag & drop pliku `.torrent` do okna, na ikonę `.exe` lub „Otwórz za pomocą…”.
 - **Linki magnet**: przycisk „Magnet…” albo po prostu Ctrl+V w oknie. Metadane pobierają się od peerów.
+- **Seedy i leechy**: ikona tętna w pasku sprawdza torrent albo magnet bez dodawania — każdy tracker osobno i DHT (BEP 33).
 - **DHT** i **PEX**: peery także bez trackerów (poza torrentami prywatnymi).
 - Trackery HTTP(S) i UDP (BEP 15), torrenty jedno- i wieloplikowe.
 - **Wybór plików** w torrentach wieloplikowych (okno przy dodawaniu i przycisk „Pliki”).
