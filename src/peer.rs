@@ -1,8 +1,10 @@
 //! Protokół peer wire (BEP 3). Jedna sesja = jedno połączenie, które jednocześnie
 //! pobiera od peera i wysyła mu dane (seedowanie).
 
+use crate::bencode::{self, Value};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
+use crate::tracker;
 use anyhow::{bail, Result};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, VecDeque};
@@ -32,6 +34,13 @@ const HAVE: u8 = 4;
 const BITFIELD: u8 = 5;
 const REQUEST: u8 = 6;
 const PIECE: u8 = 7;
+const EXTENDED: u8 = 20; // BEP 10
+
+/// Nasze numery wiadomości rozszerzeń (ogłaszane w extended handshake).
+pub(crate) const UT_PEX: u8 = 1;
+pub(crate) const UT_METADATA: u8 = 2;
+pub(crate) const METADATA_BLOCK: usize = 16 * 1024;
+const PEX_EVERY: Duration = Duration::from_secs(60);
 
 /// Statystyki jednego połączenia (do listy peerów w GUI).
 #[derive(Default)]
@@ -68,6 +77,8 @@ pub struct Shared {
     pub uploaded: Arc<AtomicU64>,
     pub limits: Arc<Limits>,
     pub peer_map: PeerMap,
+    /// Nowi peery z PEX trafiają do puli silnika.
+    pub pex_tx: mpsc::UnboundedSender<Vec<SocketAddr>>,
 }
 
 impl Shared {
@@ -169,17 +180,18 @@ impl RateLimiter {
 
 // ---------- nawiązywanie połączeń ----------
 
-fn handshake_bytes(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u8> {
+pub(crate) fn handshake_bytes(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u8> {
     let mut hs = Vec::with_capacity(68);
     hs.push(19);
     hs.extend_from_slice(b"BitTorrent protocol");
-    hs.extend_from_slice(&[0u8; 8]);
+    hs.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]); // 0x10 w bajcie 5 = BEP 10
     hs.extend_from_slice(info_hash);
     hs.extend_from_slice(peer_id);
     hs
 }
 
-async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<String> {
+/// Czyta handshake peera. Zwraca nazwę klienta i czy peer obsługuje rozszerzenia (BEP 10).
+pub(crate) async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<(String, bool)> {
     let mut resp = [0u8; 68];
     timeout(Duration::from_secs(10), stream.read_exact(&mut resp)).await??;
     if resp[0] != 19 || &resp[1..20] != b"BitTorrent protocol" {
@@ -188,7 +200,7 @@ async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<
     if resp[28..48] != info_hash[..] {
         bail!("peer ma inny torrent");
     }
-    Ok(client_name(&resp[48..68]))
+    Ok((client_name(&resp[48..68]), resp[25] & 0x10 != 0))
 }
 
 /// Połączenie wychodzące (my dzwonimy do peera).
@@ -198,19 +210,19 @@ pub async fn connect(addr: SocketAddr, sh: Arc<Shared>) -> Result<()> {
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
-    let client = read_handshake(&mut stream, &sh.t.info_hash).await?;
-    Session::new(stream, sh, addr, client, false).run().await
+    let (client, ext) = read_handshake(&mut stream, &sh.t.info_hash).await?;
+    Session::new(stream, sh, addr, client, false, ext).run().await
 }
 
 /// Połączenie przychodzące (peer znalazł nas przez tracker).
 pub async fn accept(mut stream: TcpStream, sh: Arc<Shared>) -> Result<()> {
     stream.set_nodelay(true)?;
     let addr = stream.peer_addr()?;
-    let client = read_handshake(&mut stream, &sh.t.info_hash).await?;
+    let (client, ext) = read_handshake(&mut stream, &sh.t.info_hash).await?;
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
-    Session::new(stream, sh, addr, client, true).run().await
+    Session::new(stream, sh, addr, client, true, ext).run().await
 }
 
 /// Nazwa klienta z peer_id w stylu Azureus ("-qB4650-…" → "qB 4650").
@@ -268,10 +280,23 @@ struct Session {
     out: Vec<u8>, // bufor wiadomości do wysłania
     addr: SocketAddr,
     stat: Arc<PeerStat>,
+    /// Peer obsługuje BEP 10; jego numery wiadomości ut_pex / ut_metadata.
+    ext: bool,
+    peer_pex: Option<u8>,
+    peer_metadata: Option<u8>,
+    pex_sent: std::collections::HashSet<SocketAddr>,
+    last_pex: Instant,
 }
 
 impl Session {
-    fn new(stream: TcpStream, sh: Arc<Shared>, addr: SocketAddr, client: String, incoming: bool) -> Self {
+    fn new(
+        stream: TcpStream,
+        sh: Arc<Shared>,
+        addr: SocketAddr,
+        client: String,
+        incoming: bool,
+        ext: bool,
+    ) -> Self {
         let stat = Arc::new(PeerStat::default());
         *stat.client.lock().unwrap() = client;
         stat.incoming.store(incoming, Relaxed);
@@ -297,6 +322,11 @@ impl Session {
             out: Vec::new(),
             addr,
             stat,
+            ext,
+            peer_pex: None,
+            peer_metadata: None,
+            pex_sent: Default::default(),
+            last_pex: Instant::now(),
         }
     }
 
@@ -338,6 +368,9 @@ impl Session {
             let bf = storage::bitfield(&have);
             self.queue_msg(BITFIELD, &bf);
         }
+        if self.ext {
+            self.send_ext_handshake();
+        }
         let mut have_rx = self.sh.have_tx.subscribe();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -360,6 +393,9 @@ impl Session {
                 _ = tick.tick() => {
                     self.update_interest();
                     self.check_timeouts()?;
+                    if self.peer_pex.is_some() && self.last_pex.elapsed() > PEX_EVERY {
+                        self.send_pex();
+                    }
                 }
             }
         }
@@ -484,9 +520,159 @@ impl Session {
             }
             REQUEST if payload.len() >= 12 => self.serve_request(&payload).await?,
             PIECE if payload.len() >= 8 => self.on_block(&payload).await?,
+            EXTENDED if !payload.is_empty() => self.on_extended(payload[0], &payload[1..]),
             _ => {}
         }
         Ok(())
+    }
+
+    // ---------- rozszerzenia (BEP 10): PEX i metadane ----------
+
+    fn send_ext_handshake(&mut self) {
+        let mut m = vec![("ut_metadata", Value::Int(UT_METADATA as i64))];
+        if !self.sh.t.private {
+            m.push(("ut_pex", Value::Int(UT_PEX as i64)));
+        }
+        let hs = Value::dict([
+            ("m", Value::dict(m)),
+            (
+                "v",
+                Value::bytes(concat!("mini-torrent ", env!("CARGO_PKG_VERSION"))),
+            ),
+            ("metadata_size", Value::Int(self.sh.t.info_bytes.len() as i64)),
+        ]);
+        let mut payload = vec![0u8];
+        payload.extend(hs.encode());
+        self.queue_msg(EXTENDED, &payload);
+    }
+
+    fn on_extended(&mut self, id: u8, body: &[u8]) {
+        match id {
+            0 => {
+                let Ok(v) = bencode::decode(body) else { return };
+                let m = v.get("m");
+                let id_of = |k: &str| {
+                    m.and_then(|m| m.get(k))
+                        .and_then(Value::as_int)
+                        .filter(|&i| (1..=255).contains(&i))
+                        .map(|i| i as u8)
+                };
+                self.peer_pex = id_of("ut_pex").filter(|_| !self.sh.t.private);
+                self.peer_metadata = id_of("ut_metadata");
+                if let Some(name) = v.get("v").and_then(Value::as_str) {
+                    *self.stat.client.lock().unwrap() = name.chars().take(32).collect();
+                }
+                // Pierwszą listę peerów wysyłamy szybko, potem co minutę.
+                self.last_pex = Instant::now() - PEX_EVERY + Duration::from_secs(5);
+            }
+            UT_PEX if !self.sh.t.private => {
+                let Ok(v) = bencode::decode(body) else { return };
+                let mut peers = Vec::new();
+                if let Some(b) = v.get("added").and_then(Value::as_bytes) {
+                    peers.extend(tracker::parse_compact_v4(b));
+                }
+                if let Some(b) = v.get("added6").and_then(Value::as_bytes) {
+                    peers.extend(tracker::parse_compact_v6(b));
+                }
+                peers.truncate(200);
+                if !peers.is_empty() {
+                    let _ = self.sh.pex_tx.send(peers);
+                }
+            }
+            UT_METADATA => self.on_metadata_request(body),
+            _ => {}
+        }
+    }
+
+    /// Ktoś (np. z linkiem magnet) prosi o fragment sekcji info.
+    fn on_metadata_request(&mut self, body: &[u8]) {
+        let (Some(peer_id), Ok(v)) = (self.peer_metadata, bencode::decode(body)) else {
+            return;
+        };
+        if v.get("msg_type").and_then(Value::as_int) != Some(0) {
+            return;
+        }
+        let Some(piece) = v.get("piece").and_then(Value::as_int) else {
+            return;
+        };
+        let info = &self.sh.t.info_bytes;
+        let start = piece as usize * METADATA_BLOCK;
+        let mut payload = vec![peer_id];
+        if piece < 0 || start >= info.len() {
+            payload.extend(Value::dict([("msg_type", Value::Int(2)), ("piece", Value::Int(piece))]).encode());
+        } else {
+            let end = (start + METADATA_BLOCK).min(info.len());
+            payload.extend(
+                Value::dict([
+                    ("msg_type", Value::Int(1)),
+                    ("piece", Value::Int(piece)),
+                    ("total_size", Value::Int(info.len() as i64)),
+                ])
+                .encode(),
+            );
+            payload.extend_from_slice(&info[start..end]);
+        }
+        self.queue_msg(EXTENDED, &payload);
+    }
+
+    /// PEX: mówimy peerowi o innych peerach, z którymi jesteśmy połączeni.
+    fn send_pex(&mut self) {
+        let Some(id) = self.peer_pex else { return };
+        self.last_pex = Instant::now();
+        let now: std::collections::HashSet<SocketAddr> = self
+            .sh
+            .peer_map
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|a| *a != self.addr && !a.ip().is_loopback())
+            .collect();
+        let added: Vec<_> = now.difference(&self.pex_sent).copied().take(50).collect();
+        let dropped: Vec<_> = self.pex_sent.difference(&now).copied().take(50).collect();
+        if added.is_empty() && dropped.is_empty() {
+            return;
+        }
+        let compact = |list: &[SocketAddr], v6: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            for a in list {
+                match (a, v6) {
+                    (SocketAddr::V4(a), false) => {
+                        out.extend(a.ip().octets());
+                        out.extend(a.port().to_be_bytes());
+                    }
+                    (SocketAddr::V6(a), true) => {
+                        out.extend(a.ip().octets());
+                        out.extend(a.port().to_be_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            out
+        };
+        let msg = Value::dict([
+            ("added", Value::Bytes(compact(&added, false))),
+            (
+                "added.f",
+                Value::Bytes(vec![0; added.iter().filter(|a| a.is_ipv4()).count()]),
+            ),
+            ("added6", Value::Bytes(compact(&added, true))),
+            (
+                "added6.f",
+                Value::Bytes(vec![0; added.iter().filter(|a| a.is_ipv6()).count()]),
+            ),
+            ("dropped", Value::Bytes(compact(&dropped, false))),
+            ("dropped6", Value::Bytes(compact(&dropped, true))),
+        ]);
+        for a in &added {
+            self.pex_sent.insert(*a);
+        }
+        for a in &dropped {
+            self.pex_sent.remove(a);
+        }
+        let mut payload = vec![id];
+        payload.extend(msg.encode());
+        self.queue_msg(EXTENDED, &payload);
     }
 
     /// Seedowanie: wysyłamy peerowi blok, o który prosi.

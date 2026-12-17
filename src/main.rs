@@ -6,7 +6,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bencode;
+mod dht;
 mod engine;
+mod magnet;
 mod nat;
 mod peer;
 mod storage;
@@ -135,6 +137,9 @@ struct App {
     /// Torrenty, które właśnie się pobrały (do mignięcia paska zadań).
     announced_done: std::collections::HashSet<[u8; 20]>,
     info: Option<String>,
+    magnets: Vec<MagnetJob>,
+    /// Okno „Dodaj link magnet” (treść pola).
+    magnet_input: Option<String>,
 }
 
 enum Action {
@@ -142,6 +147,15 @@ enum Action {
     Resume(usize),
     PickFiles(usize),
     Unqueue(usize),
+}
+
+/// Link magnet, dla którego szukamy metadanych.
+struct MagnetJob {
+    magnet: magnet::Magnet,
+    out_dir: PathBuf,
+    status: Arc<std::sync::Mutex<String>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 }
 
 /// Okno wyboru plików: dla nowego torrenta (przed startem) albo dla istniejącego.
@@ -178,6 +192,8 @@ impl App {
             inbox: None,
             announced_done: Default::default(),
             info: None,
+            magnets: Vec::new(),
+            magnet_input: None,
         };
         app.load_settings();
         app
@@ -227,7 +243,85 @@ impl App {
 
     fn add_torrent_file(&mut self, path: &Path) {
         match fs::read(path) {
-            Ok(data) => {
+            Ok(data) => self.open_torrent_bytes(data),
+            Err(e) => self.error = Some(format!("Nie udało się otworzyć {}: {e}", file_name(path))),
+        }
+    }
+
+    /// Dodaje link magnet: w tle szuka peerów i pobiera metadane, potem dodaje jak zwykły torrent.
+    fn add_magnet(&mut self, link: &str) {
+        self.error = None;
+        let m = match magnet::Magnet::parse(link) {
+            Ok(m) => m,
+            Err(e) => {
+                self.error = Some(format!("Zły link magnet: {e:#}"));
+                return;
+            }
+        };
+        if let Some(d) = self.downloads.iter().find(|d| d.torrent.info_hash == m.info_hash) {
+            self.error = Some(format!("„{}” już jest na liście.", d.torrent.name));
+            return;
+        }
+        if self.magnets.iter().any(|j| j.magnet.info_hash == m.info_hash) {
+            return;
+        }
+        let status = Arc::new(std::sync::Mutex::new(String::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (m2, st, sp, ctx) = (m.clone(), status.clone(), stop.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    let r = rt.block_on(magnet::fetch(m2, sp, st));
+                    rt.shutdown_background();
+                    r
+                });
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.magnets.insert(
+            0,
+            MagnetJob {
+                magnet: m,
+                out_dir: self.out_dir.clone(),
+                status,
+                stop,
+                result: rx,
+            },
+        );
+    }
+
+    fn poll_magnets(&mut self) {
+        let mut finished = Vec::new();
+        self.magnets.retain(|j| match j.result.try_recv() {
+            Ok(r) => {
+                finished.push((r, j.out_dir.clone(), j.magnet.display_name()));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for (r, out_dir, name) in finished {
+            match r {
+                Ok(data) => {
+                    let saved = std::mem::replace(&mut self.out_dir, out_dir);
+                    self.open_torrent_bytes(data);
+                    self.out_dir = saved;
+                }
+                Err(e) if e == "anulowano" => {}
+                Err(e) => self.error = Some(format!("Magnet „{name}”: {e}")),
+            }
+        }
+    }
+
+    /// Nowy torrent z bajtów pliku .torrent; dla wielu plików najpierw okno wyboru.
+    fn open_torrent_bytes(&mut self, data: Vec<u8>) {
+        {
+            {
                 // Torrent z wieloma plikami: najpierw okno wyboru plików.
                 match Torrent::from_bytes(&data) {
                     Ok(t) if t.files.iter().filter(|f| !f.pad).count() > 1 && !self.is_listed(&t) => {
@@ -244,7 +338,6 @@ impl App {
                     _ => self.add_torrent(&data, self.out_dir.clone(), true, Vec::new()),
                 }
             }
-            Err(e) => self.error = Some(format!("Nie udało się otworzyć {}: {e}", file_name(path))),
         }
     }
 
@@ -254,7 +347,11 @@ impl App {
         if arg.is_empty() {
             return;
         }
-        self.add_torrent_file(Path::new(arg));
+        if arg.starts_with("magnet:") {
+            self.add_magnet(arg);
+        } else {
+            self.add_torrent_file(Path::new(arg));
+        }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
@@ -361,6 +458,40 @@ impl App {
         let stats = self.spawn(&t, &dir, &wanted);
         self.downloads[i] = Download::new(t, dir, wanted, stats);
         self.save_session();
+    }
+
+    fn magnet_window(&mut self, ctx: &egui::Context) {
+        let Some(text) = &mut self.magnet_input else {
+            return;
+        };
+        let mut open = true;
+        let mut add = false;
+        egui::Window::new("Dodaj link magnet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("magnet:?xt=urn:btih:…")
+                        .desired_width(420.0),
+                );
+                r.request_focus();
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    ui.weak("Metadane pobiorą się od peerów (trackery z linku + DHT).");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        add = ui.button("Dodaj").clicked() || enter;
+                    });
+                });
+            });
+        if add {
+            let link = self.magnet_input.take().unwrap_or_default();
+            self.add_magnet(&link);
+        } else if !open {
+            self.magnet_input = None;
+        }
     }
 
     /// Okno wyboru plików (jeśli otwarte).
@@ -580,6 +711,22 @@ impl eframe::App for App {
         for arg in incoming {
             self.open_arg(&arg);
         }
+        // Ctrl+V z linkiem magnet w dowolnym miejscu okna.
+        let pasted: Vec<String> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Paste(t) if t.trim_start().starts_with("magnet:") => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        if self.magnet_input.is_none() {
+            for t in pasted {
+                self.add_magnet(&t);
+            }
+        }
+        self.poll_magnets();
         self.sample_speeds();
         self.notify_finished();
         self.run_queue();
@@ -623,6 +770,13 @@ impl eframe::App for App {
                             }
                             Err(e) => self.error = Some(format!("Nie udało się ustawić skojarzeń: {e}")),
                         }
+                    }
+                    if ui
+                        .button("🧲 Magnet…")
+                        .on_hover_text("Dodaj link magnet (albo po prostu wciśnij Ctrl+V w oknie)")
+                        .clicked()
+                    {
+                        self.magnet_input = Some(String::new());
                     }
                     if ui.button("➕ Dodaj .torrent…").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
@@ -675,11 +829,15 @@ impl eframe::App for App {
 
         let mut action = None;
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.downloads.is_empty() || hovering {
+            if (self.downloads.is_empty() && self.magnets.is_empty()) || hovering {
                 drop_zone(ui, hovering);
                 return;
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
+                for j in &self.magnets {
+                    magnet_card(ui, j);
+                    ui.add_space(8.0);
+                }
                 for (i, d) in self.downloads.iter().enumerate() {
                     if let Some(a) = download_card(ui, i, d) {
                         action = Some(a);
@@ -708,6 +866,7 @@ impl eframe::App for App {
             None => {}
         }
         self.file_picker(&ctx);
+        self.magnet_window(&ctx);
     }
 }
 
@@ -871,7 +1030,11 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                 State::Connecting => {
                     let known = d.stats.known_peers.load(Relaxed);
                     if known == 0 {
-                        format!("Łączenie z trackerami ({})…", t.trackers.len())
+                        if t.private {
+                            format!("Łączenie z trackerami ({})…", t.trackers.len())
+                        } else {
+                            format!("Szukanie peerów (trackery: {}, DHT)…", t.trackers.len())
+                        }
                     } else {
                         format!("Łączenie z peerami (znanych: {known})…")
                     }
@@ -913,6 +1076,32 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                 .show(ui, |ui| details(ui, d, state.is_running()));
         });
     action
+}
+
+fn magnet_card(ui: &mut egui::Ui, j: &MagnetJob) {
+    egui::Frame::group(ui.style())
+        .corner_radius(8.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("🧲 {}", j.magnet.display_name()))
+                        .strong()
+                        .size(15.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let stopping = j.stop.load(Relaxed);
+                    if ui.add_enabled(!stopping, egui::Button::new("✕ Anuluj")).clicked() {
+                        j.stop.store(true, Relaxed);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(j.status.lock().unwrap().as_str());
+            });
+        });
 }
 
 /// Mapa części i lista peerów.

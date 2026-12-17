@@ -1,11 +1,11 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::nat;
 use crate::peer::{self, Limits, PeerMap, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker::{self, Event};
+use crate::{dht, nat};
 use anyhow::Result;
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -171,8 +171,8 @@ async fn run(
     stats: Arc<Stats>,
     limits: Arc<Limits>,
 ) -> Result<Outcome> {
-    if t.trackers.is_empty() {
-        anyhow::bail!("torrent nie ma trackerów (DHT nie jest obsługiwane)");
+    if t.trackers.is_empty() && t.private {
+        anyhow::bail!("prywatny torrent bez trackerów — nie ma skąd wziąć peerów");
     }
     let n = t.pieces.len();
     let sel = t.select(wanted_files);
@@ -248,6 +248,7 @@ async fn run(
         uploaded: stats.uploaded.clone(),
         limits,
         peer_map: stats.peer_map.clone(),
+        pex_tx: peers_tx.clone(),
     });
 
     // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
@@ -296,6 +297,19 @@ async fn run(
                 };
                 *stats.port_status.lock().unwrap() = status;
                 tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+            }
+        });
+    }
+
+    // --- DHT: dodatkowe źródło peerów (nie dla torrentów prywatnych) ---
+    if !t.private {
+        let (tx, hash, stats) = (peers_tx.clone(), t.info_hash, stats.clone());
+        tokio::spawn(async move {
+            loop {
+                let _ = dht::lookup(hash, tx.clone()).await;
+                // Mało peerów = szukaj częściej.
+                let wait = if stats.peers.load(Relaxed) < 10 { 60 } else { 300 };
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         });
     }
@@ -397,7 +411,7 @@ async fn run(
                     for url in t.trackers.clone() {
                         let (client, t, tx, pid) = (client.clone(), t.clone(), peers_tx.clone(), sh.peer_id);
                         tokio::spawn(async move {
-                            if let Ok(peers) = tracker::announce(&client, &url, &t, &pid, params).await {
+                            if let Ok(peers) = tracker::announce(&client, &url, &t.info_hash, &pid, params).await {
                                 let _ = tx.send(peers);
                             }
                         });
@@ -488,7 +502,7 @@ fn verify(st: &Storage, t: &Torrent, stats: &Stats) -> Result<Option<Vec<bool>>>
     Ok(Some(have.into_iter().map(|h| h.into_inner()).collect()))
 }
 
-fn make_peer_id() -> [u8; 20] {
+pub(crate) fn make_peer_id() -> [u8; 20] {
     use rand::Rng;
     let mut id = *b"-MT0003-000000000000";
     let mut rng = rand::thread_rng();
@@ -626,6 +640,14 @@ mod tests {
             "seeder nie wystartował: {:?}",
             seeder.state()
         );
+        // Metadane (BEP 9) od seedera — tak jak przy linku magnet.
+        let seed_addr: SocketAddr = format!("127.0.0.1:{}", seeder.listen_port.load(Relaxed))
+            .parse()
+            .unwrap();
+        let info = crate::magnet::from_peer(seed_addr, t.info_hash, make_peer_id())
+            .await
+            .unwrap();
+        assert_eq!(info, t.info_bytes);
         storage::delete_resume(&t.info_hash); // leecher ma zacząć od zera
         let leecher = start(t.clone(), leech_dir.clone(), vec![], limiter, || {});
         let l2 = leecher.clone();
