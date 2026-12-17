@@ -4,7 +4,6 @@
 
 use anyhow::{bail, Context, Result};
 use num_bigint::BigUint;
-use rand::Rng;
 use sha1::{Digest, Sha1};
 use std::io;
 use std::pin::Pin;
@@ -163,15 +162,14 @@ impl AsyncWrite for PeerStream {
 // ---------- negocjacja ----------
 
 fn keypair() -> (BigUint, [u8; 96]) {
-    let x = BigUint::from_bytes_be(&rand::thread_rng().gen::<[u8; 20]>());
+    let x = BigUint::from_bytes_be(&rand::random::<[u8; 20]>());
     let y = BigUint::from(2u8).modpow(&x, &prime());
     (x, to_96(&y))
 }
 
 fn random_pad() -> Vec<u8> {
-    let mut rng = rand::thread_rng();
-    let n = rng.gen_range(0..=MAX_PAD);
-    (0..n).map(|_| rng.gen()).collect()
+    let n = rand::random_range(0..=MAX_PAD);
+    (0..n).map(|_| rand::random::<u8>()).collect()
 }
 
 /// Czyta bajty, aż w strumieniu pojawi się `pattern` (szukamy najwyżej `limit` bajtów).

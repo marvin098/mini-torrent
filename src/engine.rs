@@ -503,11 +503,11 @@ fn verify(st: &Storage, t: &Torrent, stats: &Stats) -> Result<Option<Vec<bool>>>
 }
 
 pub(crate) fn make_peer_id() -> [u8; 20] {
-    use rand::Rng;
+    use rand::RngExt;
     let mut id = *b"-MT0003-000000000000";
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     for b in &mut id[8..] {
-        *b = rng.sample(rand::distributions::Alphanumeric);
+        *b = rng.sample(rand::distr::Alphanumeric);
     }
     id
 }
