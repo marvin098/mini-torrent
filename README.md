@@ -45,7 +45,7 @@ wymuszenie konkretnego: zmienna środowiskowa `WGPU_BACKEND=dx12` lub `vulkan`.
 
 ## Instalacja
 
-### Gotowy plik (Windows, Linux, macOS)
+### Gotowy plik (Windows)
 
 Gotowe binarki są dołączane do każdego wydania w zakładce **Releases**
 (np. `mini-torrent-windows-x64.exe`). Wystarczy pobrać i uruchomić.
@@ -68,7 +68,7 @@ Pierwszy build trwa kilka minut, kolejne idą szybko.
 Przy pierwszym uruchomieniu Zapora Windows może zapytać o dostęp do sieci. Zezwól,
 inaczej program nie połączy się z peerami.
 
-### Budowanie na Linuksie i macOS
+### Budowanie na Linuksie i macOS (bez oficjalnego wsparcia)
 
 Zainstaluj Rusta przez <https://rustup.rs>, następnie:
 
@@ -95,9 +95,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI (GitHub Actions) sprawdza formatowanie, clippy oraz build i testy na Windows, Linuksie
-i macOS. Wypchnięcie taga `v*` (np. `v0.2.0`) buduje wersje release i publikuje je
-w zakładce Releases.
+CI (GitHub Actions) sprawdza formatowanie, clippy oraz build i testy na Windows.
+Wypchnięcie taga `v*` (np. `v0.2.0`) buduje wersję release dla Windows i publikuje ją
+w zakładce Releases, z opisem z odpowiedniej sekcji `CHANGELOG.md`.
 
 ## Struktura kodu
 
