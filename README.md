@@ -122,7 +122,8 @@ w zakładce Releases, z opisem z odpowiedniej sekcji `CHANGELOG.md`.
 | `src/peer.rs` | protokół peer wire: sesja pobierająca i wysyłająca naraz, endgame, limit wysyłania |
 | `src/storage.rs` | zapis/odczyt pozycyjny, pliki rzadkie na Windowsie, plik wznawiania |
 | `src/engine.rs` | silnik na osobnym wątku (tokio): trackery, peery, nasłuch portu, weryfikacja danych |
-| `src/main.rs` | GUI (egui): drag & drop, karty torrentów, wykres prędkości, sesja między uruchomieniami |
+| `src/main.rs` | GUI (egui): drag & drop, lista torrentów, szczegóły, panel ustawień, sesja między uruchomieniami |
+| `src/theme.rs` | wygląd: kolory, czcionki, rysowane ikony i małe kontrolki (pasek postępu, przełącznik) |
 
 ## Licencja
 
@@ -133,3 +134,6 @@ Do wyboru jedna z licencji:
 
 Jeśli nie zaznaczysz inaczej, każdy wkład celowo zgłoszony do włączenia w projekt
 jest objęty powyższą podwójną licencją, bez dodatkowych warunków.
+
+Wbudowane czcionki [Inter](https://rsms.me/inter/) i [JetBrains Mono](https://www.jetbrains.com/lp/mono/)
+są na licencji SIL Open Font License 1.1 (pliki `OFL-*.txt` w `assets/fonts`).

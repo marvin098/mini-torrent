@@ -2,6 +2,18 @@
 
 Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/).
 
+## [Unreleased]
+
+### Zmienione
+
+- Nowy wygląd GUI, dalej minimalistyczny: ciemny motyw z jednym kolorem akcentu, czcionki Inter
+  i JetBrains Mono wbudowane w program, cienkie paski postępu i etykiety stanu.
+- Lista torrentów z filtrem (Wszystkie / Aktywne / Gotowe); szczegóły (mapa części, wykres
+  prędkości, peery) rozwijają się po kliknięciu nazwy.
+- Ustawienia (folder, limity, „Naraz”, szyfrowanie, odświeżanie, skojarzenia plików) przeniesione
+  do panelu pod zębatką; na dole pasek stanu z łączną prędkością.
+- Komunikaty o błędach i informacje można zamknąć.
+
 ## [0.3.0] - 2026-12-17
 
 ### Dodane
