@@ -15,6 +15,8 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
 
 ### Zmienione
 
+- Skojarzenia `.torrent` i `magnet:` zapisywane bezpośrednio przez API rejestru Windows zamiast
+  ukrytego `reg.exe` (mniej fałszywych alarmów antywirusa).
 - Lista peerów w szczegółach: ok. 11 widocznych wierszy, stały nagłówek, płynne przewijanie,
   sortowanie po prędkości pobierania i licznik „połączonych / wysyła do nas”.
 
