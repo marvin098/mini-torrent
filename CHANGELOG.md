@@ -42,4 +42,4 @@ Pierwsza wersja: lekki klient BitTorrent z GUI w egui. Parser bencode, trackery 
 torrenty jedno- i wieloplikowe, weryfikacja części SHA-1, kilka torrentów naraz z paskiem postępu
 i wykresem prędkości, drag & drop pliku `.torrent`.
 
-[0.2.0]: https://github.com/marvin098/mini-torrent/compare/29aea94...v0.2.0
+[0.2.0]: https://github.com/marvin098/mini-torrent/compare/29aea94...0.2.0
