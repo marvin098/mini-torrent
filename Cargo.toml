@@ -1,0 +1,25 @@
+[package]
+name = "mini-torrent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+description = "Lekki klient BitTorrent z minimalistycznym GUI (egui)"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["bittorrent", "torrent", "p2p", "egui", "gui"]
+categories = ["network-programming", "gui"]
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha1 = "0.10"
+rand = "0.8"
+url = "2"
+eframe = "0.38"
+rfd = "0.18"
+dirs = "6"
+
+[profile.release]
+strip = true
+lto = true

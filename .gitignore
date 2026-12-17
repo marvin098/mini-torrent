@@ -1,0 +1,15 @@
+# Build artifacts
+/target
+/target-cache
+
+# Editors / IDE
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
