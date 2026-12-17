@@ -132,6 +132,8 @@ struct App {
     /// Ile torrentów może pobierać naraz (0 = bez limitu); seedowanie się nie liczy.
     max_active: usize,
     encryption: bool,
+    /// Całkowity zakaz wysyłania.
+    no_upload: bool,
     saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
@@ -214,6 +216,7 @@ impl App {
             download_limit_mb: 0.0,
             max_active: 3,
             encryption: true,
+            no_upload: false,
             saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
@@ -236,13 +239,14 @@ impl App {
 
     fn settings_text(&self) -> String {
         format!(
-            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nencryption={}\nsteady_refresh={}\n",
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nencryption={}\nsteady_refresh={}\nno_upload={}\n",
             self.out_dir.display(),
             self.upload_limit_mb,
             self.download_limit_mb,
             self.max_active,
             self.encryption,
-            self.steady_refresh
+            self.steady_refresh,
+            self.no_upload
         )
     }
 
@@ -258,6 +262,7 @@ impl App {
                     "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
                     "max_active" => self.max_active = v.parse().unwrap_or(3),
                     "encryption" => self.encryption = v != "false",
+                    "no_upload" => self.no_upload = v == "true",
                     "steady_refresh" => self.steady_refresh = v != "false",
                     _ => {}
                 }
@@ -775,6 +780,7 @@ impl eframe::App for App {
             .bytes_per_sec
             .store((self.download_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
         self.limits.encryption.store(self.encryption, Relaxed);
+        self.limits.no_upload.store(self.no_upload, Relaxed);
         self.save_settings_if_changed();
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
@@ -994,7 +1000,12 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
                     ui.label(theme::mono(format!("↓ {}/s", human(down as u64)), 12.0, ACCENT));
-                    ui.label(theme::mono(format!("↑ {}/s", human(up as u64)), 12.0, UPLOAD));
+                    if self.no_upload {
+                        ui.label(theme::mono("↑ wyłączone", 12.0, ERROR))
+                            .on_hover_text("Wysyłanie jest wyłączone w ustawieniach.");
+                    } else {
+                        ui.label(theme::mono(format!("↑ {}/s", human(up as u64)), 12.0, UPLOAD));
+                    }
                     let mut parts = vec![format!("aktywne: {}", self.active_count())];
                     if queued > 0 {
                         parts.push(format!("w kolejce: {queued}"));
@@ -1048,6 +1059,8 @@ impl App {
                 });
                 ui.add_space(10.0);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    // Miejsce na pasek przewijania, żeby nie nachodził na przełączniki.
+                    ui.set_max_width(ui.available_width() - 10.0);
                     theme::section(ui, "Pobieranie");
                     ui.add_space(2.0);
                     ui.label(RichText::new("Zapisuj do").size(12.0).color(MUTED));
@@ -1095,11 +1108,15 @@ impl App {
                         limit_field(ui, &mut self.download_limit_mb)
                             .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
                     });
-                    setting_row(ui, "Wysyłanie", |ui| {
-                        limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
-                            "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
-                        );
+                    let no_upload = self.no_upload;
+                    ui.add_enabled_ui(!no_upload, |ui| {
+                        setting_row(ui, "Wysyłanie", |ui| {
+                            limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
+                                "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
+                            );
+                        });
                     });
+                    no_upload_row(ui, &mut self.no_upload);
 
                     ui.add_space(12.0);
                     theme::section(ui, "Połączenia i ekran");
@@ -1148,6 +1165,40 @@ fn setting_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) 
         ui.label(label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
     });
+}
+
+/// Czerwony przełącznik „Nie wysyłaj” z ostrzeżeniem.
+fn no_upload_row(ui: &mut egui::Ui, value: &mut bool) {
+    const TIP: &str = "Peery chętniej wysyłają tym, którzy też wysyłają. Z wyłączonym wysyłaniem \
+                       pobieranie zwykle zwalnia, czasem mocno. Lepiej ustaw niski limit, np. 0,1 MB/s.";
+    let r = egui::Frame::new()
+        .fill(ERROR.gamma_multiply(if *value { 0.10 } else { 0.05 }))
+        .stroke(Stroke::new(
+            1.0,
+            ERROR.gamma_multiply(if *value { 0.40 } else { 0.22 }),
+        ))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    theme::toggle_colored(ui, value, ERROR).on_hover_text(TIP);
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(theme::strong("Nie wysyłaj").color(ERROR));
+                        ui.label(
+                            RichText::new("Tylko pobieranie. Może mocno je spowolnić.")
+                                .size(12.0)
+                                .color(Color32::from_rgb(201, 143, 143)),
+                        );
+                    });
+                });
+            });
+        });
+    r.response.on_hover_text(TIP);
+    ui.add_space(4.0);
 }
 
 fn toggle_row(ui: &mut egui::Ui, label: &str, desc: &str, value: &mut bool) {
@@ -1522,7 +1573,7 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
-                egui::vec2(col, 0.0),
+                egui::vec2(col, 1000.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(col);
@@ -1530,7 +1581,7 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
                 },
             );
             ui.allocate_ui_with_layout(
-                egui::vec2(col, 0.0),
+                egui::vec2(col, 1000.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(col);
@@ -1572,59 +1623,124 @@ fn details_overview(ui: &mut egui::Ui, d: &Download, running: bool) {
 }
 
 fn peers_table(ui: &mut egui::Ui, d: &Download) {
+    use egui_extras::{Column, TableBuilder};
     let t = &d.torrent;
-    theme::section(ui, "Peery");
     let peers = d.stats.peer_map.lock().unwrap();
-    if peers.is_empty() {
+    let rate = |a: &SocketAddr| d.peer_rates.get(a).map_or((0.0, 0.0), |r| (r.2, r.3));
+    let mut rows: Vec<_> = peers.iter().map(|(a, st)| (a, st, rate(a))).collect();
+    // Najszybsi u góry: pobieranie, potem wysyłanie; adres trzyma stałą kolejność przy remisie.
+    rows.sort_by(|a, b| {
+        (b.2)
+            .0
+            .total_cmp(&(a.2).0)
+            .then((b.2).1.total_cmp(&(a.2).1))
+            .then(a.0.cmp(b.0))
+    });
+    ui.horizontal(|ui| {
+        theme::section(ui, "Peery");
+        if !rows.is_empty() {
+            let sending = rows.iter().filter(|r| (r.2).0 > 1.0).count();
+            ui.label(
+                RichText::new(format!("{} połączonych · {sending} wysyła do nas", rows.len()))
+                    .size(11.5)
+                    .color(LABEL),
+            );
+        }
+    });
+    if rows.is_empty() {
         ui.label(RichText::new("Brak połączonych peerów.").size(12.0).color(MUTED));
         return;
     }
-    let mut rows: Vec<_> = peers.iter().collect();
-    let rate = |a: &SocketAddr| d.peer_rates.get(a).map_or((0.0, 0.0), |r| (r.2, r.3));
-    rows.sort_by(|a, b| {
-        let (ra, rb) = (rate(a.0), rate(b.0));
-        (rb.0 + rb.1).total_cmp(&(ra.0 + ra.1))
-    });
     let n = t.pieces.len().max(1) as f32;
-    let cell = |s: String, c: Color32| RichText::new(s).size(12.0).color(c);
-    egui::ScrollArea::both()
-        .id_salt(("peers", t.info_hash))
-        .max_height(190.0)
-        .max_width(ui.available_width())
-        .show(ui, |ui| {
-            egui::Grid::new(("peer_grid", t.info_hash))
-                .num_columns(6)
-                .spacing(egui::vec2(14.0, 6.0))
-                .show(ui, |ui| {
-                    for h in ["Adres", "Klient", "Ma", "↓", "↑", ""] {
-                        ui.label(cell(h.into(), LABEL));
+    let cell = |ui: &mut egui::Ui, s: String, c: Color32| {
+        ui.add(egui::Label::new(RichText::new(s).size(12.0).color(c)).truncate());
+    };
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    const ROW: f32 = 22.0;
+    // Ok. 11 wierszy widocznych naraz; reszta przewija się pod stałym nagłówkiem.
+    let height = (rows.len() as f32 * ROW).min(ROW * 11.0);
+    ui.push_id(("peers", t.info_hash), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(130.0).at_least(100.0).clip(true))
+            .column(Column::remainder().at_least(60.0).clip(true))
+            .column(Column::exact(38.0))
+            .column(Column::exact(70.0))
+            .column(Column::exact(62.0))
+            .column(Column::exact(22.0))
+            .min_scrolled_height(height)
+            .max_scroll_height(height)
+            .animate_scrolling(true)
+            .header(20.0, |mut h| {
+                let head = |ui: &mut egui::Ui, s: &str| {
+                    ui.label(RichText::new(s).size(11.5).color(LABEL));
+                };
+                h.col(|ui| head(ui, "Adres"));
+                h.col(|ui| head(ui, "Klient"));
+                h.col(|ui| {
+                    ui.with_layout(right, |ui| head(ui, "Ma"));
+                });
+                h.col(|ui| {
+                    ui.with_layout(right, |ui| head(ui, "↓"));
+                });
+                h.col(|ui| {
+                    ui.with_layout(right, |ui| head(ui, "↑"));
+                });
+                h.col(|_| {});
+            })
+            .body(|body| {
+                body.rows(ROW, rows.len(), |mut row| {
+                    let (addr, st, (dr, ur)) = rows[row.index()];
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(theme::mono(addr.to_string(), 11.5, TEXT2)).truncate());
+                    });
+                    row.col(|ui| cell(ui, st.client.lock().unwrap().clone(), MUTED));
+                    row.col(|ui| {
+                        ui.with_layout(right, |ui| {
+                            let have = st.pieces.load(Relaxed) as f32 / n * 100.0;
+                            cell(ui, format!("{have:.0}%"), MUTED)
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(right, |ui| {
+                            let c = if dr > 1.0 { ACCENT } else { MUTED };
+                            cell(ui, format!("{}/s", human(dr as u64)), c)
+                        });
+                    });
+                    row.col(|ui| {
+                        ui.with_layout(right, |ui| {
+                            let c = if ur > 1.0 { UPLOAD } else { MUTED };
+                            cell(ui, format!("{}/s", human(ur as u64)), c)
+                        });
+                    });
+                    let enc = st.encrypted.load(Relaxed);
+                    let mut tips = Vec::new();
+                    if enc {
+                        tips.push("połączenie szyfrowane");
                     }
-                    ui.end_row();
-                    for (addr, st) in rows {
-                        let (dr, ur) = rate(addr);
-                        ui.label(theme::mono(addr.to_string(), 11.5, TEXT2));
-                        ui.label(cell(st.client.lock().unwrap().clone(), MUTED));
-                        ui.label(cell(
-                            format!("{:.0}%", st.pieces.load(Relaxed) as f32 / n * 100.0),
-                            MUTED,
-                        ));
-                        ui.label(cell(format!("{}/s", human(dr as u64)), TEXT2));
-                        ui.label(cell(format!("{}/s", human(ur as u64)), MUTED));
-                        let mut flags = Vec::new();
-                        if st.encrypted.load(Relaxed) {
-                            flags.push("szyfr.");
+                    if st.incoming.load(Relaxed) {
+                        tips.push("połączył się do nas");
+                    }
+                    if st.choking.load(Relaxed) {
+                        tips.push("na razie nam nie wysyła (dławi)");
+                    }
+                    row.col(|ui| {
+                        if enc {
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                            theme::paint_icon(ui.painter(), r, Icon::Lock, LABEL);
                         }
                         if st.incoming.load(Relaxed) {
-                            flags.push("przych.");
+                            ui.label(RichText::new("←").size(11.5).color(LABEL));
                         }
-                        if st.choking.load(Relaxed) {
-                            flags.push("dławi");
-                        }
-                        ui.label(cell(flags.join(" · "), LABEL));
-                        ui.end_row();
+                    });
+                    if !tips.is_empty() {
+                        row.response().on_hover_text(tips.join("\n"));
                     }
                 });
-        });
+            });
+    });
 }
 
 /// Pasek z kolorem każdego fragmentu: im więcej pobranych części w fragmencie, tym jaśniej.

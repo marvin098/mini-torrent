@@ -20,6 +20,7 @@ eframe = "0.38"
 rfd = "0.18"
 dirs = "7"
 num-bigint = "0.4"
+egui_extras = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }

@@ -152,6 +152,8 @@ pub struct Limits {
     pub down: RateLimiter,
     /// Próbuj szyfrować połączenia wychodzące (MSE/PE).
     pub encryption: AtomicBool,
+    /// Nie wysyłaj nikomu danych (wszyscy peery zostają zdławieni).
+    pub no_upload: AtomicBool,
 }
 
 impl Default for Limits {
@@ -160,6 +162,7 @@ impl Default for Limits {
             up: RateLimiter::new(),
             down: RateLimiter::new(),
             encryption: AtomicBool::new(true),
+            no_upload: AtomicBool::new(false),
         }
     }
 }
@@ -596,7 +599,9 @@ impl Session {
 
     /// Wykonuje decyzję silnika (chokera): komu wysyłamy dane.
     fn update_choke(&mut self) {
-        let allow = self.stat.upload_slot.load(Relaxed) && self.peer_interested;
+        let allow = self.stat.upload_slot.load(Relaxed)
+            && self.peer_interested
+            && !self.sh.limits.no_upload.load(Relaxed);
         if allow && self.am_choking {
             self.am_choking = false;
             self.queue_msg(UNCHOKE, &[]);
