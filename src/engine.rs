@@ -154,6 +154,19 @@ async fn run(
         }
     }
     let mut done_count = have.iter().filter(|&&h| h).count();
+
+    // --- Wolne miejsce: pliki rzadkie nie rezerwują miejsca, więc sprawdzamy sami ---
+    let missing: u64 = (0..n).filter(|&i| !have[i]).map(|i| t.piece_len(i) as u64).sum();
+    if let Some(free) = storage::free_space(out_dir) {
+        const MARGIN: u64 = 64 * 1024 * 1024;
+        if free < missing + MARGIN {
+            anyhow::bail!(
+                "za mało miejsca na dysku: potrzeba {}, wolne {}",
+                crate::human(missing + MARGIN),
+                crate::human(free)
+            );
+        }
+    }
     stats.done_pieces.store(done_count, Relaxed);
     let complete = done_count == n;
     stats.set_state(if complete {
@@ -163,6 +176,10 @@ async fn run(
     });
 
     let (piece_tx, mut piece_rx) = mpsc::channel::<(usize, Vec<u8>)>(16);
+    // Zapis na dysk w osobnym wątku, żeby wolny dysk (HDD) nie blokował obsługi sieci.
+    let (write_tx, written_rx) = spawn_writer(storage.clone());
+    let mut written_rx = written_rx;
+    let mut writing: HashSet<usize> = HashSet::new();
     let (peers_tx, mut peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
     let (have_tx, _) = broadcast::channel(1024);
     let sh = Arc::new(Shared {
@@ -232,19 +249,25 @@ async fn run(
     loop {
         tokio::select! {
             Some((idx, data)) = piece_rx.recv() => {
-                if sh.have[idx].load(Relaxed) {
+                if sh.have[idx].load(Relaxed) || !writing.insert(idx) {
                     continue; // duplikat z końcówki
                 }
-                storage.write_piece(idx, &data)?;
+                stats.downloaded.fetch_add(data.len() as u64, Relaxed);
+                if stats.state() == State::Connecting {
+                    stats.set_state(State::Downloading);
+                }
+                if write_tx.send((idx, data)).await.is_err() {
+                    anyhow::bail!("wątek zapisu na dysk przestał działać");
+                }
+            }
+            Some(res) = written_rx.recv() => {
+                let idx = res?;
+                writing.remove(&idx);
                 sh.have[idx].store(true, Relaxed);
                 let _ = sh.have_tx.send(idx);
                 done_count += 1;
                 dirty = true;
                 stats.done_pieces.store(done_count, Relaxed);
-                stats.downloaded.fetch_add(data.len() as u64, Relaxed);
-                if stats.state() == State::Connecting {
-                    stats.set_state(State::Downloading);
-                }
                 if done_count == n {
                     sh.complete.store(true, Relaxed);
                     *stats.download_secs.lock().unwrap() = Some(started.elapsed().as_secs_f64());
@@ -318,6 +341,28 @@ async fn run(
             }
         }
     }
+}
+
+/// Wątek zapisujący części na dysk. Odsyła numer zapisanej części albo błąd (np. pełny dysk).
+#[allow(clippy::type_complexity)]
+fn spawn_writer(
+    storage: Arc<Storage>,
+) -> (
+    mpsc::Sender<(usize, Vec<u8>)>,
+    mpsc::UnboundedReceiver<Result<usize>>,
+) {
+    let (tx, mut rx) = mpsc::channel::<(usize, Vec<u8>)>(8);
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Some((idx, data)) = rx.blocking_recv() {
+            let res = storage.write_piece(idx, &data).map(|_| idx);
+            let failed = res.is_err();
+            if done_tx.send(res).is_err() || failed {
+                return;
+            }
+        }
+    });
+    (tx, done_rx)
 }
 
 /// Sprawdza SHA-1 każdej części na dysku (kilka wątków naraz). `None` = przerwane.

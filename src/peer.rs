@@ -406,7 +406,9 @@ impl Session {
             || !self.sh.have[index].load(Relaxed)
             || len == 0
             || len > MAX_REQUEST
-            || begin + len > self.sh.t.piece_len(index)
+            || begin
+                .checked_add(len)
+                .is_none_or(|end| end > self.sh.t.piece_len(index))
         {
             return Ok(()); // nieprawidłowe albo czegoś nie mamy — ignorujemy
         }
