@@ -27,7 +27,7 @@ jobs:
           mkdir dist
           cp target/release/mini-torrent.exe dist/mini-torrent-windows-x64.exe
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mini-torrent-windows-x64
           path: dist/*
