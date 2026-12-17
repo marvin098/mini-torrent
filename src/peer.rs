@@ -2,6 +2,7 @@
 //! pobiera od peera i wysyła mu dane (seedowanie).
 
 use crate::bencode::{self, Value};
+use crate::mse::{self, PeerStream};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker;
@@ -12,8 +13,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, ReadHalf, WriteHalf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
@@ -50,6 +51,7 @@ pub struct PeerStat {
     /// Ile części ma peer.
     pub pieces: AtomicU32,
     pub incoming: AtomicBool,
+    pub encrypted: AtomicBool,
     /// Peer nas dławi (nie wysyła).
     pub choking: AtomicBool,
     /// Pierwsze bajty peer_id, np. "-qB4650-" (nazwa klienta).
@@ -127,10 +129,21 @@ impl Shared {
 }
 
 /// Limity prędkości wspólne dla wszystkich torrentów.
-#[derive(Default)]
 pub struct Limits {
     pub up: RateLimiter,
     pub down: RateLimiter,
+    /// Próbuj szyfrować połączenia wychodzące (MSE/PE).
+    pub encryption: AtomicBool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            up: RateLimiter::new(),
+            down: RateLimiter::new(),
+            encryption: AtomicBool::new(true),
+        }
+    }
 }
 
 /// Prosty token bucket (0 bajtów/s = bez limitu).
@@ -191,7 +204,10 @@ pub(crate) fn handshake_bytes(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> Vec<u
 }
 
 /// Czyta handshake peera. Zwraca nazwę klienta i czy peer obsługuje rozszerzenia (BEP 10).
-pub(crate) async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20]) -> Result<(String, bool)> {
+pub(crate) async fn read_handshake(
+    stream: &mut (impl AsyncRead + Unpin),
+    info_hash: &[u8; 20],
+) -> Result<(String, bool)> {
     let mut resp = [0u8; 68];
     timeout(Duration::from_secs(10), stream.read_exact(&mut resp)).await??;
     if resp[0] != 19 || &resp[1..20] != b"BitTorrent protocol" {
@@ -205,23 +221,46 @@ pub(crate) async fn read_handshake(stream: &mut TcpStream, info_hash: &[u8; 20])
 
 /// Połączenie wychodzące (my dzwonimy do peera).
 pub async fn connect(addr: SocketAddr, sh: Arc<Shared>) -> Result<()> {
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
-    stream.set_nodelay(true)?;
+    let tcp = || async {
+        let s = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await??;
+        s.set_nodelay(true)?;
+        anyhow::Ok(s)
+    };
+    // Najpierw szyfrowanie (jeśli włączone); część klientów go nie zna — wtedy zwykłe połączenie.
+    let mut stream = None;
+    if sh.limits.encryption.load(Relaxed) {
+        if let Ok(Ok(s)) = timeout(
+            Duration::from_secs(10),
+            mse::initiate(tcp().await?, &sh.t.info_hash),
+        )
+        .await
+        {
+            stream = Some(s);
+        }
+    }
+    let mut stream = match stream {
+        Some(s) => s,
+        None => PeerStream::plain(tcp().await?),
+    };
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
+    stream.flush().await?;
     let (client, ext) = read_handshake(&mut stream, &sh.t.info_hash).await?;
     Session::new(stream, sh, addr, client, false, ext).run().await
 }
 
 /// Połączenie przychodzące (peer znalazł nas przez tracker).
-pub async fn accept(mut stream: TcpStream, sh: Arc<Shared>) -> Result<()> {
+pub async fn accept(stream: TcpStream, sh: Arc<Shared>) -> Result<()> {
     stream.set_nodelay(true)?;
     let addr = stream.peer_addr()?;
+    // Przyjmujemy i zwykłe, i szyfrowane połączenia.
+    let mut stream = timeout(Duration::from_secs(10), mse::accept(stream, &sh.t.info_hash)).await??;
     let (client, ext) = read_handshake(&mut stream, &sh.t.info_hash).await?;
     stream
         .write_all(&handshake_bytes(&sh.t.info_hash, &sh.peer_id))
         .await?;
+    stream.flush().await?;
     Session::new(stream, sh, addr, client, true, ext).run().await
 }
 
@@ -266,7 +305,7 @@ struct Job {
 
 struct Session {
     sh: Arc<Shared>,
-    wr: OwnedWriteHalf,
+    wr: WriteHalf<PeerStream>,
     msgs: mpsc::Receiver<(u8, Vec<u8>)>,
     reader: tokio::task::JoinHandle<()>,
     peer_has: Vec<bool>,
@@ -290,19 +329,21 @@ struct Session {
 
 impl Session {
     fn new(
-        stream: TcpStream,
+        stream: PeerStream,
         sh: Arc<Shared>,
         addr: SocketAddr,
         client: String,
         incoming: bool,
         ext: bool,
     ) -> Self {
+        let encrypted = stream.is_encrypted();
         let stat = Arc::new(PeerStat::default());
         *stat.client.lock().unwrap() = client;
         stat.incoming.store(incoming, Relaxed);
+        stat.encrypted.store(encrypted, Relaxed);
         stat.choking.store(true, Relaxed);
         sh.peer_map.lock().unwrap().insert(addr, stat.clone());
-        let (rd, wr) = stream.into_split();
+        let (rd, wr) = tokio::io::split(stream);
         let (tx, msgs) = mpsc::channel(64);
         let reader = tokio::spawn(read_loop(rd, tx, sh.limits.clone()));
         let n = sh.t.pieces.len();
@@ -355,7 +396,11 @@ impl Session {
 
     async fn flush(&mut self) -> Result<()> {
         if !self.out.is_empty() {
-            timeout(Duration::from_secs(30), self.wr.write_all(&self.out)).await??;
+            timeout(Duration::from_secs(30), async {
+                self.wr.write_all(&self.out).await?;
+                self.wr.flush().await
+            })
+            .await??;
             self.out.clear();
         }
         Ok(())
@@ -771,7 +816,7 @@ impl Session {
 }
 
 /// Osobne zadanie czytające wiadomości (czytanie nie jest „cancel-safe” w select!).
-async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>, limits: Arc<Limits>) {
+async fn read_loop(mut rd: ReadHalf<PeerStream>, tx: mpsc::Sender<(u8, Vec<u8>)>, limits: Arc<Limits>) {
     let _ = async {
         loop {
             let mut len_buf = [0u8; 4];

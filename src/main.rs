@@ -9,6 +9,7 @@ mod bencode;
 mod dht;
 mod engine;
 mod magnet;
+mod mse;
 mod nat;
 mod peer;
 mod storage;
@@ -127,6 +128,7 @@ struct App {
     download_limit_mb: f64,
     /// Ile torrentów może pobierać naraz (0 = bez limitu); seedowanie się nie liczy.
     max_active: usize,
+    encryption: bool,
     saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
@@ -184,6 +186,7 @@ impl App {
             upload_limit_mb: 0.0,
             download_limit_mb: 0.0,
             max_active: 3,
+            encryption: true,
             saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
@@ -203,11 +206,12 @@ impl App {
 
     fn settings_text(&self) -> String {
         format!(
-            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nsteady_refresh={}\n",
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nmax_active={}\nencryption={}\nsteady_refresh={}\n",
             self.out_dir.display(),
             self.upload_limit_mb,
             self.download_limit_mb,
             self.max_active,
+            self.encryption,
             self.steady_refresh
         )
     }
@@ -223,6 +227,7 @@ impl App {
                     "upload_limit_mb" => self.upload_limit_mb = v.parse().unwrap_or(0.0),
                     "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
                     "max_active" => self.max_active = v.parse().unwrap_or(3),
+                    "encryption" => self.encryption = v != "false",
                     "steady_refresh" => self.steady_refresh = v != "false",
                     _ => {}
                 }
@@ -739,6 +744,7 @@ impl eframe::App for App {
             .down
             .bytes_per_sec
             .store((self.download_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.limits.encryption.store(self.encryption, Relaxed);
         self.save_settings_if_changed();
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
@@ -813,6 +819,11 @@ impl eframe::App for App {
                         .custom_formatter(|v, _| if v < 1.0 { "∞".into() } else { format!("{v:.0}") }),
                 )
                 .on_hover_text("Ile torrentów pobiera jednocześnie; reszta czeka w kolejce. 0 = bez limitu.");
+                ui.separator();
+                ui.checkbox(&mut self.encryption, "Szyfrowanie").on_hover_text(
+                    "Szyfruje połączenia z peerami (MSE/PE), gdy druga strona to obsługuje. \
+                     Pomaga, gdy dostawca internetu spowalnia torrenty.",
+                );
                 ui.separator();
                 ui.checkbox(&mut self.steady_refresh, "Stałe odświeżanie")
                     .on_hover_text(
@@ -1159,6 +1170,9 @@ fn details(ui: &mut egui::Ui, d: &Download, running: bool) {
                         }
                         if st.choking.load(Relaxed) {
                             flags.push("dławi");
+                        }
+                        if st.encrypted.load(Relaxed) {
+                            flags.push("🔒");
                         }
                         ui.weak(flags.join(", "));
                         ui.end_row();
