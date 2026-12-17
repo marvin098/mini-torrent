@@ -189,6 +189,7 @@ async fn run(
         have: have.iter().map(|&h| AtomicBool::new(h)).collect(),
         complete: AtomicBool::new(complete),
         queue: Mutex::new((0..n).filter(|&i| !have[i]).collect()),
+        availability: (0..n).map(|_| Default::default()).collect(),
         in_flight: Mutex::new(HashMap::new()),
         piece_tx,
         have_tx,
@@ -417,4 +418,154 @@ fn make_peer_id() -> [u8; 20] {
         *b = rng.sample(rand::distributions::Alphanumeric);
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn bstr(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend(format!("{}:", s.len()).bytes());
+        out.extend_from_slice(s);
+    }
+
+    /// Buduje wieloplikowy .torrent z podanych plików (nazwa, zawartość).
+    pub fn make_torrent(name: &str, tracker: &str, piece_len: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        let mut pieces = Vec::new();
+        for chunk in all.chunks(piece_len) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut info = b"d5:filesl".to_vec();
+        for (fname, data) in files {
+            info.extend(format!("d6:lengthi{}e4:pathl", data.len()).bytes());
+            bstr(&mut info, fname.as_bytes());
+            info.extend(b"ee");
+        }
+        info.extend(b"e4:name");
+        bstr(&mut info, name.as_bytes());
+        info.extend(format!("12:piece lengthi{piece_len}e6:pieces").bytes());
+        bstr(&mut info, &pieces);
+        info.push(b'e');
+        let mut out = b"d8:announce".to_vec();
+        bstr(&mut out, tracker.as_bytes());
+        out.extend(b"4:info");
+        out.extend(info);
+        out.push(b'e');
+        out
+    }
+
+    /// Minimalny tracker HTTP: zapamiętuje porty i oddaje wszystkich jako 127.0.0.1.
+    async fn tiny_tracker() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ports: Arc<Mutex<Vec<u16>>> = Arc::default();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let ports = ports.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(p) = req.split("port=").nth(1) {
+                        let p: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(p) = p.parse::<u16>() {
+                            let mut v = ports.lock().unwrap();
+                            if !v.contains(&p) {
+                                v.push(p);
+                            }
+                        }
+                    }
+                    let mut compact = Vec::new();
+                    for p in ports.lock().unwrap().iter() {
+                        compact.extend([127, 0, 0, 1]);
+                        compact.extend(p.to_be_bytes());
+                    }
+                    let mut body = b"d8:intervali60e5:peers".to_vec();
+                    bstr(&mut body, &compact);
+                    body.push(b'e');
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}/announce")
+    }
+
+    fn wait_until(stats: &Stats, secs: u64, cond: impl Fn(&Stats) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if cond(stats) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downloads_from_local_seeder() {
+        let tracker = tiny_tracker().await;
+        let mut rng_data =
+            |n: usize, seed: u8| -> Vec<u8> { (0..n).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect() };
+        let a = rng_data(100_000, 7);
+        let b = rng_data(250_123, 99);
+        let name = format!("mt-test-{}", std::process::id());
+        let data = make_torrent(&name, &tracker, 32 * 1024, &[("a.bin", &a), ("sub_b.bin", &b)]);
+        let t = Arc::new(Torrent::from_bytes(&data).unwrap());
+
+        let root = std::env::temp_dir().join(&name);
+        let (seed_dir, leech_dir) = (root.join("seed"), root.join("leech"));
+        let _ = fs_remove(&root);
+        std::fs::create_dir_all(seed_dir.join(&name)).unwrap();
+        std::fs::write(seed_dir.join(&name).join("a.bin"), &a).unwrap();
+        std::fs::write(seed_dir.join(&name).join("sub_b.bin"), &b).unwrap();
+        std::fs::create_dir_all(&leech_dir).unwrap();
+        storage::delete_resume(&t.info_hash);
+
+        let limiter = Arc::new(RateLimiter::new());
+        let seeder = start(t.clone(), seed_dir.clone(), limiter.clone(), || {});
+        let n = t.pieces.len();
+        let s2 = seeder.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || wait_until(&s2, 30, |s| s.state() == State::Seeding))
+                .await
+                .unwrap(),
+            "seeder nie wystartował: {:?}",
+            seeder.state()
+        );
+        storage::delete_resume(&t.info_hash); // leecher ma zacząć od zera
+        let leecher = start(t.clone(), leech_dir.clone(), limiter, || {});
+        let l2 = leecher.clone();
+        let ok =
+            tokio::task::spawn_blocking(move || wait_until(&l2, 60, |s| s.done_pieces.load(Relaxed) == n))
+                .await
+                .unwrap();
+        assert!(
+            ok,
+            "pobrano {}/{n}, stan {:?}",
+            leecher.done_pieces.load(Relaxed),
+            leecher.state()
+        );
+        seeder.stop.store(true, Relaxed);
+        leecher.stop.store(true, Relaxed);
+        let l3 = leecher.clone();
+        tokio::task::spawn_blocking(move || wait_until(&l3, 10, |s| !s.state().is_running()))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(leech_dir.join(&name).join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(leech_dir.join(&name).join("sub_b.bin")).unwrap(), b);
+        storage::delete_resume(&t.info_hash);
+        let _ = fs_remove(&root);
+    }
+
+    fn fs_remove(p: &Path) -> std::io::Result<()> {
+        std::fs::remove_dir_all(p)
+    }
 }
