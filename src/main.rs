@@ -1848,7 +1848,7 @@ fn register_file_types() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let cmd = format!("\"{}\" \"%1\"", exe.display());
     let icon = format!("\"{}\",0", exe.display());
-    let c = r"HKCU\Software\Classes";
+    let c = r"Software\Classes";
     let entries: [(String, &str, &str); 7] = [
         (format!(r"{c}\.torrent"), "", "mini-torrent.torrent"),
         (format!(r"{c}\mini-torrent.torrent"), "", "Plik torrent"),
@@ -1859,21 +1859,7 @@ fn register_file_types() -> Result<(), String> {
         (format!(r"{c}\magnet\shell\open\command"), "", &cmd),
     ];
     for (key, name, value) in entries {
-        use std::os::windows::process::CommandExt;
-        let mut c = std::process::Command::new("reg");
-        c.args(["add", &key, "/f", "/t", "REG_SZ", "/d", value]);
-        if name.is_empty() {
-            c.arg("/ve");
-        } else {
-            c.args(["/v", name]);
-        }
-        let out = c
-            .creation_flags(0x0800_0000)
-            .output()
-            .map_err(|e| e.to_string())?; // bez okna konsoli
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
+        set_user_reg_string(&key, name, value).map_err(|e| format!("{key}: {e}"))?;
     }
     // Powiadom Eksplorator o zmianie skojarzeń.
     unsafe {
@@ -1883,6 +1869,40 @@ fn register_file_types() -> Result<(), String> {
             std::ptr::null(),
             std::ptr::null(),
         );
+    }
+    Ok(())
+}
+
+/// Zapisuje wartość tekstową (REG_SZ) w HKEY_CURRENT_USER bezpośrednio przez API rejestru,
+/// bez uruchamiania `reg.exe`. Pusta nazwa oznacza wartość domyślną klucza.
+#[cfg(windows)]
+fn set_user_reg_string(key: &str, name: &str, value: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let key_w = wide(key);
+    let name_w = wide(name);
+    let value_w = wide(value);
+    // SAFETY: wszystkie wskaźniki wskazują na poprawne, zakończone zerem bufory UTF-16,
+    // które żyją do końca wywołania. RegSetKeyValueW sam tworzy brakujący klucz.
+    let rc = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key_w.as_ptr(),
+            if name.is_empty() {
+                std::ptr::null()
+            } else {
+                name_w.as_ptr()
+            },
+            REG_SZ,
+            value_w.as_ptr().cast(),
+            (value_w.len() * 2) as u32,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc as i32).to_string());
     }
     Ok(())
 }
