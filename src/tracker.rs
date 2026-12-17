@@ -164,7 +164,9 @@ async fn udp_roundtrip(sock: &UdpSocket, req: &[u8], tid: u32) -> Result<Vec<u8>
 }
 
 fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
-    b.chunks_exact(6)
+    b.as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| {
             let ip = Ipv4Addr::new(c[0], c[1], c[2], c[3]);
             SocketAddr::new(ip.into(), u16::from_be_bytes([c[4], c[5]]))
@@ -174,7 +176,9 @@ fn parse_compact_v4(b: &[u8]) -> Vec<SocketAddr> {
 }
 
 fn parse_compact_v6(b: &[u8]) -> Vec<SocketAddr> {
-    b.chunks_exact(18)
+    b.as_chunks::<18>()
+        .0
+        .iter()
         .map(|c| {
             let ip: [u8; 16] = c[..16].try_into().unwrap();
             SocketAddr::new(Ipv6Addr::from(ip).into(), u16::from_be_bytes([c[16], c[17]]))

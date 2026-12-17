@@ -41,10 +41,7 @@ impl Torrent {
         if pieces_raw.len() % 20 != 0 {
             bail!("pole 'pieces' ma złą długość");
         }
-        let pieces: Vec<[u8; 20]> = pieces_raw
-            .chunks_exact(20)
-            .map(|c| c.try_into().unwrap())
-            .collect();
+        let pieces: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
 
         let root_dir = sanitize(&name);
         let files = if let Some(len) = info.get("length").and_then(Value::as_int) {
