@@ -1,7 +1,7 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::peer::{self, RateLimiter, Shared};
+use crate::peer::{self, Limits, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker::{self, Event};
@@ -98,7 +98,7 @@ pub fn idle(t: &Torrent, out_dir: &Path) -> Arc<Stats> {
 pub fn start(
     t: Arc<Torrent>,
     out_dir: PathBuf,
-    limiter: Arc<RateLimiter>,
+    limits: Arc<Limits>,
     on_update: impl Fn() + Send + 'static,
 ) -> Arc<Stats> {
     let stats = new_stats(State::Connecting);
@@ -110,7 +110,7 @@ pub fn start(
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| {
-                let r = rt.block_on(run(t, &out_dir, s.clone(), limiter));
+                let r = rt.block_on(run(t, &out_dir, s.clone(), limits));
                 rt.shutdown_background(); // zrywa wszystkie połączenia
                 r
             });
@@ -125,12 +125,7 @@ pub fn start(
     stats
 }
 
-async fn run(
-    t: Arc<Torrent>,
-    out_dir: &Path,
-    stats: Arc<Stats>,
-    limiter: Arc<RateLimiter>,
-) -> Result<Outcome> {
+async fn run(t: Arc<Torrent>, out_dir: &Path, stats: Arc<Stats>, limits: Arc<Limits>) -> Result<Outcome> {
     if t.trackers.is_empty() {
         anyhow::bail!("torrent nie ma trackerów (DHT nie jest obsługiwane)");
     }
@@ -193,7 +188,7 @@ async fn run(
         piece_tx,
         have_tx,
         uploaded: stats.uploaded.clone(),
-        limiter,
+        limits,
     });
 
     // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
@@ -527,7 +522,7 @@ mod tests {
         std::fs::create_dir_all(&leech_dir).unwrap();
         storage::delete_resume(&t.info_hash);
 
-        let limiter = Arc::new(RateLimiter::new());
+        let limiter = Arc::new(Limits::default());
         let seeder = start(t.clone(), seed_dir.clone(), limiter.clone(), || {});
         let n = t.pieces.len();
         let s2 = seeder.clone();

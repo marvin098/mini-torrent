@@ -14,7 +14,7 @@ mod tracker;
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use engine::{State, Stats};
-use peer::RateLimiter;
+use peer::Limits;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,8 +89,10 @@ struct App {
     out_dir: PathBuf,
     downloads: Vec<Download>,
     error: Option<String>,
-    limiter: Arc<RateLimiter>,
+    limits: Arc<Limits>,
     upload_limit_mb: f64,
+    download_limit_mb: f64,
+    saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
     awake: bool,
@@ -106,16 +108,60 @@ impl App {
         let out_dir = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        App {
+        let mut app = App {
             ctx,
             out_dir,
             downloads: Vec::new(),
             error: None,
-            limiter: Arc::new(RateLimiter::new()),
+            limits: Arc::new(Limits::default()),
             upload_limit_mb: 0.0,
+            download_limit_mb: 0.0,
+            saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
             awake: false,
+        };
+        app.load_settings();
+        app
+    }
+
+    // --- ustawienia zapamiętane między uruchomieniami ---
+
+    fn settings_text(&self) -> String {
+        format!(
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nsteady_refresh={}\n",
+            self.out_dir.display(),
+            self.upload_limit_mb,
+            self.download_limit_mb,
+            self.steady_refresh
+        )
+    }
+
+    fn load_settings(&mut self) {
+        if let Ok(text) = fs::read_to_string(app_dir().join("settings.txt")) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                match k {
+                    "out_dir" if Path::new(v).is_dir() => self.out_dir = PathBuf::from(v),
+                    "upload_limit_mb" => self.upload_limit_mb = v.parse().unwrap_or(0.0),
+                    "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
+                    "steady_refresh" => self.steady_refresh = v != "false",
+                    _ => {}
+                }
+            }
+        }
+        self.saved_settings = self.settings_text();
+    }
+
+    /// Zapisuje ustawienia, jeśli coś się zmieniło (wołane co klatkę, więc tylko porównanie tekstu).
+    fn save_settings_if_changed(&mut self) {
+        let now = self.settings_text();
+        if now != self.saved_settings {
+            let _ =
+                fs::create_dir_all(app_dir()).and_then(|_| fs::write(app_dir().join("settings.txt"), &now));
+            self.saved_settings = now;
         }
     }
 
@@ -160,12 +206,9 @@ impl App {
 
     fn spawn(&self, t: &Arc<Torrent>, out_dir: &Path) -> Arc<Stats> {
         let ctx = self.ctx.clone();
-        engine::start(
-            t.clone(),
-            out_dir.to_path_buf(),
-            self.limiter.clone(),
-            move || ctx.request_repaint(),
-        )
+        engine::start(t.clone(), out_dir.to_path_buf(), self.limits.clone(), move || {
+            ctx.request_repaint()
+        })
     }
 
     fn resume(&mut self, i: usize) {
@@ -300,9 +343,15 @@ impl eframe::App for App {
 
         self.sample_speeds();
         self.update_keep_awake();
-        self.limiter
+        self.limits
+            .up
             .bytes_per_sec
             .store((self.upload_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.limits
+            .down
+            .bytes_per_sec
+            .store((self.download_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.save_settings_if_changed();
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
         // gdy aplikacja rysuje nieregularnie (dużo klatek przy ruchu myszy, potem cisza).
@@ -337,27 +386,11 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Limit wysyłania:");
-                ui.add(
-                    egui::DragValue::new(&mut self.upload_limit_mb)
-                        .range(0.0..=1000.0)
-                        .speed(0.1)
-                        .custom_formatter(|v, _| {
-                            if v <= 0.0 {
-                                "bez limitu".into()
-                            } else {
-                                format!("{v:.1} MB/s")
-                            }
-                        })
-                        .custom_parser(|s| {
-                            let num: String = s
-                                .chars()
-                                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-                                .collect();
-                            Some(num.replace(',', ".").parse().unwrap_or(0.0))
-                        }),
-                )
-                .on_hover_text(
+                ui.label("Limit pobierania:");
+                limit_field(ui, &mut self.download_limit_mb)
+                    .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
+                ui.label("wysyłania:");
+                limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
                     "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
                 );
                 ui.separator();
@@ -393,6 +426,29 @@ impl eframe::App for App {
             None => {}
         }
     }
+}
+
+/// Pole limitu prędkości w MB/s (0 = bez limitu).
+fn limit_field(ui: &mut egui::Ui, value: &mut f64) -> egui::Response {
+    ui.add(
+        egui::DragValue::new(value)
+            .range(0.0..=1000.0)
+            .speed(0.1)
+            .custom_formatter(|v, _| {
+                if v <= 0.0 {
+                    "bez limitu".into()
+                } else {
+                    format!("{v:.1} MB/s")
+                }
+            })
+            .custom_parser(|s| {
+                let num: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+                    .collect();
+                Some(num.replace(',', ".").parse().unwrap_or(0.0))
+            }),
+    )
 }
 
 fn drop_zone(ui: &mut egui::Ui, hovering: bool) {

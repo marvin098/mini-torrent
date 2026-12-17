@@ -48,7 +48,7 @@ pub struct Shared {
     pub piece_tx: mpsc::Sender<(usize, Vec<u8>)>,
     pub have_tx: broadcast::Sender<usize>,
     pub uploaded: Arc<AtomicU64>,
-    pub limiter: Arc<RateLimiter>,
+    pub limits: Arc<Limits>,
 }
 
 impl Shared {
@@ -96,10 +96,23 @@ impl Shared {
     }
 }
 
-/// Prosty token bucket dla limitu wysyłania (wspólny dla wszystkich torrentów).
+/// Limity prędkości wspólne dla wszystkich torrentów.
+#[derive(Default)]
+pub struct Limits {
+    pub up: RateLimiter,
+    pub down: RateLimiter,
+}
+
+/// Prosty token bucket (0 bajtów/s = bez limitu).
 pub struct RateLimiter {
     pub bytes_per_sec: AtomicU64, // 0 = bez limitu
     state: Mutex<(f64, Instant)>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateLimiter {
@@ -217,7 +230,7 @@ impl Session {
     fn new(stream: TcpStream, sh: Arc<Shared>) -> Self {
         let (rd, wr) = stream.into_split();
         let (tx, msgs) = mpsc::channel(64);
-        let reader = tokio::spawn(read_loop(rd, tx));
+        let reader = tokio::spawn(read_loop(rd, tx, sh.limits.clone()));
         let n = sh.t.pieces.len();
         Session {
             sh,
@@ -433,7 +446,7 @@ impl Session {
             return Ok(()); // nieprawidłowe albo czegoś nie mamy — ignorujemy
         }
         self.flush().await?;
-        self.sh.limiter.acquire(len as usize).await;
+        self.sh.limits.up.acquire(len as usize).await;
         let mut msg = Vec::with_capacity(8 + len as usize);
         msg.extend((index as u32).to_be_bytes());
         msg.extend(begin.to_be_bytes());
@@ -508,7 +521,7 @@ impl Session {
 }
 
 /// Osobne zadanie czytające wiadomości (czytanie nie jest „cancel-safe” w select!).
-async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>) {
+async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>, limits: Arc<Limits>) {
     let _ = async {
         loop {
             let mut len_buf = [0u8; 4];
@@ -521,11 +534,16 @@ async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>) {
             if len > MAX_MSG {
                 bail!("za duża wiadomość");
             }
-            let mut buf = vec![0u8; len];
+            // Limit pobierania: przed odebraniem bloku danych czekamy na „żetony”.
+            // Gdy przestajemy czytać, TCP sam spowalnia peera.
+            let mut id = [0u8; 1];
+            timeout(Duration::from_secs(60), rd.read_exact(&mut id)).await??;
+            if id[0] == PIECE {
+                limits.down.acquire(len.saturating_sub(9)).await;
+            }
+            let mut buf = vec![0u8; len - 1];
             timeout(Duration::from_secs(60), rd.read_exact(&mut buf)).await??;
-            let id = buf[0];
-            buf.remove(0);
-            if tx.send((id, buf)).await.is_err() {
+            if tx.send((id[0], buf)).await.is_err() {
                 return Ok(());
             }
         }
