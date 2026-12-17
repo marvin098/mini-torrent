@@ -41,6 +41,8 @@ pub struct Shared {
     pub have: Vec<AtomicBool>,
     pub complete: AtomicBool,
     pub queue: Mutex<VecDeque<usize>>,
+    /// Części potrzebne dla wybranych plików.
+    pub wanted: Vec<bool>,
     /// Ilu połączonych peerów ma daną część (do wyboru najrzadszych części).
     pub availability: Vec<AtomicU32>,
     /// Ile sesji pobiera teraz daną część (w końcówce może być kilka naraz).
@@ -73,7 +75,7 @@ impl Shared {
             }
             fl.keys()
                 .copied()
-                .filter(|&i| peer_has[i] && Some(i) != not && !self.have[i].load(Relaxed))
+                .filter(|&i| peer_has[i] && Some(i) != not && !self.have[i].load(Relaxed) && self.wanted[i])
                 .min_by_key(|i| fl[i])
         })?;
         *fl.entry(idx).or_insert(0) += 1;
@@ -89,7 +91,7 @@ impl Shared {
         });
         if left == Some(0) {
             fl.remove(&idx);
-            if !self.have[idx].load(Relaxed) {
+            if !self.have[idx].load(Relaxed) && self.wanted[idx] {
                 self.queue.lock().unwrap().push_front(idx);
             }
         }
@@ -315,7 +317,7 @@ impl Session {
                 .peer_has
                 .iter()
                 .enumerate()
-                .any(|(i, &p)| p && !self.sh.have[i].load(Relaxed))
+                .any(|(i, &p)| p && self.sh.wanted[i] && !self.sh.have[i].load(Relaxed))
     }
 
     fn update_interest(&mut self) {
@@ -400,6 +402,7 @@ impl Session {
                     *slot = true;
                     if !self.am_interested
                         && !self.sh.complete.load(Relaxed)
+                        && self.sh.wanted[i]
                         && !self.sh.have[i].load(Relaxed)
                     {
                         self.am_interested = true;

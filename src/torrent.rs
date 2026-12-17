@@ -117,11 +117,59 @@ impl Torrent {
         })
     }
 
+    /// Wylicza, które części są potrzebne dla wybranych plików (`wanted[i]` dla pliku `i`,
+    /// brak wpisu = pobieraj) i które pliki trzeba mieć na dysku.
+    pub fn select(&self, wanted: &[bool]) -> Selection {
+        let n = self.pieces.len();
+        let pl = self.piece_length;
+        let want = |i: usize| wanted.get(i).copied().unwrap_or(true);
+        let mut ranges = Vec::with_capacity(self.files.len()); // zakres części każdego pliku
+        let mut off = 0u64;
+        for f in &self.files {
+            ranges.push((f.length > 0).then(|| (off / pl) as usize..=((off + f.length - 1) / pl) as usize));
+            off += f.length;
+        }
+        let mut pieces = vec![false; n];
+        for (i, f) in self.files.iter().enumerate() {
+            if let (false, true, Some(r)) = (f.pad, want(i), ranges[i].clone()) {
+                pieces[r].fill(true);
+            }
+        }
+        // Plik otwieramy, gdy jest wybrany albo dzieli część z wybranym (granica plików).
+        let open_files: Vec<bool> = self
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| !f.pad && (want(i) || ranges[i].clone().is_some_and(|r| pieces[r].contains(&true))))
+            .collect();
+        let mut readable = vec![true; n];
+        for (i, f) in self.files.iter().enumerate() {
+            if let (false, false, Some(r)) = (f.pad, open_files[i], ranges[i].clone()) {
+                readable[r].fill(false);
+            }
+        }
+        Selection {
+            pieces,
+            open_files,
+            readable,
+        }
+    }
+
     /// Rozmiar danej części (ostatnia zwykle jest krótsza).
     pub fn piece_len(&self, index: usize) -> u32 {
         let start = index as u64 * self.piece_length;
         (self.total_length - start).min(self.piece_length) as u32
     }
+}
+
+/// Wynik `Torrent::select`.
+pub struct Selection {
+    /// Części do pobrania.
+    pub pieces: Vec<bool>,
+    /// Pliki, które tworzymy na dysku.
+    pub open_files: Vec<bool>,
+    /// Części, które w całości leżą w otwartych plikach (tylko takie możemy wysyłać innym).
+    pub readable: Vec<bool>,
 }
 
 /// Zabezpieczenie przed path traversal ("../../etc/passwd" w złośliwym torrencie).

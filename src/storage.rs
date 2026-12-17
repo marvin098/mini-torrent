@@ -14,12 +14,13 @@ pub struct Storage {
 
 impl Storage {
     /// Otwiera/tworzy pliki. Zwraca też, czy jakieś dane już były na dysku (wtedy warto wznowić).
-    pub fn open(out_dir: &Path, t: &Torrent) -> Result<(Self, bool)> {
+    /// `open_files[i] == false` = plik pominięty (nie tworzymy go, odczyt daje zera).
+    pub fn open(out_dir: &Path, t: &Torrent, open_files: &[bool]) -> Result<(Self, bool)> {
         let mut files = Vec::new();
         let mut offset = 0;
         let mut existed = false;
-        for f in &t.files {
-            if f.pad {
+        for (i, f) in t.files.iter().enumerate() {
+            if f.pad || !open_files.get(i).copied().unwrap_or(true) {
                 files.push((None, offset, f.length));
                 offset += f.length;
                 continue;
