@@ -1,6 +1,6 @@
 # mini-torrent
 
-[![CI](https://github.com/OWNER/mini-torrent/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/mini-torrent/actions/workflows/ci.yml)
+[![CI](https://github.com/marvin098/mini-torrent/actions/workflows/ci.yml/badge.svg)](https://github.com/marvin098/mini-torrent/actions/workflows/ci.yml)
 [![Licencja: MIT OR Apache-2.0](https://img.shields.io/badge/licencja-MIT%20OR%20Apache--2.0-blue.svg)](#licencja)
 
 Lekki klient BitTorrent napisany w Ruście, z minimalistycznym, czytelnym GUI (egui).
@@ -15,18 +15,33 @@ Jeden plik `.exe`, bez instalatora i bez runtime'u.
 - Kilka torrentów naraz, każdy na osobnej karcie z paskiem postępu i wykresem prędkości.
 - Trackery HTTP(S) i UDP (BEP 15), torrenty jedno- i wieloplikowe.
 - Weryfikacja części skrótem SHA-1 przed zapisem na dysk.
+- **Seedowanie**: po pobraniu (i w trakcie) wysyła części innym peerom, z opcjonalnym limitem wysyłania.
+- **Wznawianie**: stan zapisuje się co 15 s; po zamknięciu programu, awarii czy restarcie komputera
+  pobieranie rusza od miejsca, w którym stanęło. Lista torrentów wraca sama po ponownym uruchomieniu.
+  Bez pliku stanu program sprawdza dane na dysku i dociąga tylko brakujące lub uszkodzone części.
+- Końcówka pobierania (endgame): ostatnie części pobierane równolegle od kilku peerów.
+- Na Windowsie: pliki rzadkie (sparse) — bez wielominutowych przestojów NTFS przy dużych torrentach —
+  oraz blokada usypiania komputera w trakcie pobierania.
 - Wybór folderu docelowego (domyślnie **Pobrane**), przycisk „Otwórz folder”.
-- Natywna aplikacja: niskie zużycie RAM i natychmiastowy start.
+- Natywna aplikacja: natychmiastowy start, mały apetyt na pamięć.
 
 ## Ograniczenia
 
-Ta wersja jest celowo prosta:
+Projekt jest celowo prosty:
 
 - Brak linków magnet i DHT, więc torrent musi mieć trackery (HTTP lub UDP).
-- Brak wznawiania: po ponownym uruchomieniu torrent pobiera się od zera.
-- Tylko pobiera, nie seeduje.
+- Brak UPnP: żeby inni mogli łączyć się z Tobą z internetu, przekieruj na routerze port TCP
+  z zakresu 6881–6999 (program bierze pierwszy wolny, zwykle 6881). Bez tego seedowanie
+  i tak działa na połączeniach, które nawiązujesz sam.
 
-Seedowanie i wznawianie pobierania są w trakcie prac.
+## Monitory OLED z G-Sync / FreeSync
+
+Opcja **„Stałe odświeżanie”** (domyślnie włączona) rysuje okno w stałym tempie 60 klatek/s.
+Monitory z VRR — zwłaszcza OLED — migoczą, gdy aplikacja rysuje nieregularnie, bo zmienia się
+częstotliwość odświeżania panelu. Jeśli mimo to coś migocze, w Panelu sterowania NVIDIA
+(Zarządzaj ustawieniami 3D → Ustawienia programu → `mini-torrent.exe`) ustaw
+„Technologia monitora” na **Stała częstotliwość odświeżania**. Renderer to wgpu (Vulkan lub DX12);
+wymuszenie konkretnego: zmienna środowiskowa `WGPU_BACKEND=dx12` lub `vulkan`.
 
 ## Instalacja
 
@@ -81,7 +96,7 @@ cargo test
 ```
 
 CI (GitHub Actions) sprawdza formatowanie, clippy oraz build i testy na Windows, Linuksie
-i macOS. Wypchnięcie taga `v*` (np. `v0.1.0`) buduje wersje release i publikuje je
+i macOS. Wypchnięcie taga `v*` (np. `v0.2.0`) buduje wersje release i publikuje je
 w zakładce Releases.
 
 ## Struktura kodu
@@ -91,9 +106,10 @@ w zakładce Releases.
 | `src/bencode.rs` | parser formatu bencode (.torrent, odpowiedzi trackerów) |
 | `src/torrent.rs` | metadane torrenta, lista plików, info hash |
 | `src/tracker.rs` | trackery HTTP(S) i UDP (BEP 15) |
-| `src/peer.rs` | protokół peer wire: handshake, wiadomości, pobieranie części |
-| `src/engine.rs` | silnik pobierania na osobnym wątku (tokio), zapis na dysk, statystyki |
-| `src/main.rs` | GUI (egui): drag & drop, karty pobierania, wykres prędkości |
+| `src/peer.rs` | protokół peer wire: sesja pobierająca i wysyłająca naraz, endgame, limit wysyłania |
+| `src/storage.rs` | zapis/odczyt pozycyjny, pliki rzadkie na Windowsie, plik wznawiania |
+| `src/engine.rs` | silnik na osobnym wątku (tokio): trackery, peery, nasłuch portu, weryfikacja danych |
+| `src/main.rs` | GUI (egui): drag & drop, karty torrentów, wykres prędkości, sesja między uruchomieniami |
 
 ## Licencja
 

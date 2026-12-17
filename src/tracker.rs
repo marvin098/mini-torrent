@@ -8,17 +8,33 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+#[derive(Clone, Copy)]
+pub enum Event {
+    None,
+    Started,
+    Completed,
+}
+
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub port: u16,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub left: u64,
+    pub event: Event,
+}
+
 pub async fn announce(
     client: &reqwest::Client,
     url: &str,
     t: &Torrent,
     peer_id: &[u8; 20],
-    port: u16,
+    p: Params,
 ) -> Result<Vec<SocketAddr>> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        http_announce(client, url, t, peer_id, port).await
+        http_announce(client, url, t, peer_id, p).await
     } else if url.starts_with("udp://") {
-        udp_announce(url, t, peer_id, port).await
+        udp_announce(url, t, peer_id, p).await
     } else {
         bail!("nieobsługiwany typ trackera: {url}")
     }
@@ -29,14 +45,22 @@ async fn http_announce(
     url: &str,
     t: &Torrent,
     peer_id: &[u8; 20],
-    port: u16,
+    p: Params,
 ) -> Result<Vec<SocketAddr>> {
     let sep = if url.contains('?') { '&' } else { '?' };
+    let event = match p.event {
+        Event::None => "",
+        Event::Started => "&event=started",
+        Event::Completed => "&event=completed",
+    };
     let full = format!(
-        "{url}{sep}info_hash={}&peer_id={}&port={port}&uploaded=0&downloaded=0&left={}&compact=1&event=started",
+        "{url}{sep}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=80{event}",
         percent_encode(&t.info_hash),
         percent_encode(peer_id),
-        t.total_length
+        p.port,
+        p.uploaded,
+        p.downloaded,
+        p.left
     );
     let body = client.get(full).send().await?.bytes().await?;
     let v = bencode::decode(&body).context("tracker zwrócił niepoprawny bencode")?;
@@ -62,7 +86,7 @@ async fn http_announce(
     Ok(peers)
 }
 
-async fn udp_announce(url: &str, t: &Torrent, peer_id: &[u8; 20], port: u16) -> Result<Vec<SocketAddr>> {
+async fn udp_announce(url: &str, t: &Torrent, peer_id: &[u8; 20], p: Params) -> Result<Vec<SocketAddr>> {
     let u = url::Url::parse(url)?;
     let host = u.host_str().context("brak hosta")?;
     let tport = u.port().context("brak portu trackera UDP")?;
@@ -94,14 +118,19 @@ async fn udp_announce(url: &str, t: &Torrent, peer_id: &[u8; 20], port: u16) -> 
     req.extend(tid.to_be_bytes());
     req.extend(t.info_hash);
     req.extend(peer_id);
-    req.extend(0u64.to_be_bytes()); // downloaded
-    req.extend(t.total_length.to_be_bytes()); // left
-    req.extend(0u64.to_be_bytes()); // uploaded
-    req.extend(2u32.to_be_bytes()); // event = started
+    req.extend(p.downloaded.to_be_bytes());
+    req.extend(p.left.to_be_bytes());
+    req.extend(p.uploaded.to_be_bytes());
+    let event: u32 = match p.event {
+        Event::None => 0,
+        Event::Completed => 1,
+        Event::Started => 2,
+    };
+    req.extend(event.to_be_bytes());
     req.extend(0u32.to_be_bytes()); // ip (domyślny)
     req.extend(rand::random::<u32>().to_be_bytes()); // key
     req.extend((-1i32).to_be_bytes()); // num_want = domyślnie
-    req.extend(port.to_be_bytes());
+    req.extend(p.port.to_be_bytes());
     let resp = udp_roundtrip(&sock, &req, tid).await?;
     if resp.len() < 20 {
         bail!("za krótka odpowiedź announce");

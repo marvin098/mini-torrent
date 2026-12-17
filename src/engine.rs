@@ -1,41 +1,60 @@
-//! Silnik pobierania — działa na osobnym wątku z własnym runtime'em tokio,
+//! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::peer::Peer;
+use crate::peer::{self, RateLimiter, Shared};
+use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
-use crate::tracker;
-use anyhow::{Context, Result};
+use crate::tracker::{self, Event};
+use anyhow::Result;
 use sha1::{Digest, Sha1};
-use std::collections::{HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
 
-const MAX_PEERS: usize = 40;
-const LISTEN_PORT: u16 = 6881;
+const MAX_OUTGOING: usize = 40;
+const MAX_INCOMING: usize = 30;
 const REANNOUNCE: Duration = Duration::from_secs(120);
+const RESUME_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
+    Checking,
     Connecting,
     Downloading,
-    Done { secs: f64 },
-    Cancelled,
+    Seeding,
+    /// Zatrzymane przed końcem — można wznowić.
+    Paused,
+    /// Zatrzymane po pobraniu całości (koniec seedowania).
+    Stopped,
     Error(String),
+}
+
+impl State {
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self,
+            State::Checking | State::Connecting | State::Downloading | State::Seeding
+        )
+    }
 }
 
 pub struct Stats {
     pub done_pieces: AtomicUsize,
+    pub checked_pieces: AtomicUsize,
+    /// Bajty pobrane w tej sesji (do liczenia prędkości).
     pub downloaded: AtomicU64,
+    pub uploaded: Arc<AtomicU64>,
     pub peers: AtomicUsize,
     pub known_peers: AtomicUsize,
-    pub cancel: AtomicBool,
-    pub state: Mutex<State>,
+    pub listen_port: AtomicUsize,
+    pub stop: AtomicBool,
+    pub download_secs: Mutex<Option<f64>>,
+    state: Mutex<State>,
 }
 
 impl Stats {
@@ -47,35 +66,58 @@ impl Stats {
     }
 }
 
-/// Uruchamia pobieranie w tle. `on_update` jest wołane przy zmianach (np. by odświeżyć GUI).
-pub fn start(t: Arc<Torrent>, out_dir: PathBuf, on_update: impl Fn() + Send + 'static) -> Arc<Stats> {
-    let stats = Arc::new(Stats {
+enum Outcome {
+    Paused,
+    Stopped,
+}
+
+fn new_stats(state: State) -> Arc<Stats> {
+    Arc::new(Stats {
         done_pieces: AtomicUsize::new(0),
+        checked_pieces: AtomicUsize::new(0),
         downloaded: AtomicU64::new(0),
+        uploaded: Arc::new(AtomicU64::new(0)),
         peers: AtomicUsize::new(0),
         known_peers: AtomicUsize::new(0),
-        cancel: AtomicBool::new(false),
-        state: Mutex::new(State::Connecting),
-    });
+        listen_port: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+        download_secs: Mutex::new(None),
+        state: Mutex::new(state),
+    })
+}
+
+/// Statystyki torrenta, który jest na liście, ale nie działa (postęp z pliku .resume).
+pub fn idle(t: &Torrent, out_dir: &Path) -> Arc<Stats> {
+    let n = t.pieces.len();
+    let done = storage::load_resume(&t.info_hash, out_dir, n).map_or(0, |b| b.iter().filter(|&&h| h).count());
+    let stats = new_stats(if done == n { State::Stopped } else { State::Paused });
+    stats.done_pieces.store(done, Relaxed);
+    stats
+}
+
+pub fn start(
+    t: Arc<Torrent>,
+    out_dir: PathBuf,
+    limiter: Arc<RateLimiter>,
+    on_update: impl Fn() + Send + 'static,
+) -> Arc<Stats> {
+    let stats = new_stats(State::Connecting);
     let s = stats.clone();
     std::thread::spawn(move || {
-        let started = Instant::now();
         let result = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| {
-                let r = rt.block_on(run(t, &out_dir, s.clone()));
-                rt.shutdown_background(); // przerywa wszystkie połączenia z peerami
+                let r = rt.block_on(run(t, &out_dir, s.clone(), limiter));
+                rt.shutdown_background(); // zrywa wszystkie połączenia
                 r
             });
         s.peers.store(0, Relaxed);
         s.set_state(match result {
-            Ok(true) => State::Done {
-                secs: started.elapsed().as_secs_f64(),
-            },
-            Ok(false) => State::Cancelled,
+            Ok(Outcome::Paused) => State::Paused,
+            Ok(Outcome::Stopped) => State::Stopped,
             Err(e) => State::Error(format!("{e:#}")),
         });
         on_update();
@@ -83,51 +125,134 @@ pub fn start(t: Arc<Torrent>, out_dir: PathBuf, on_update: impl Fn() + Send + 's
     stats
 }
 
-type Queue = Arc<Mutex<VecDeque<usize>>>;
-type Active = Arc<Mutex<HashSet<SocketAddr>>>;
-
-/// Zwraca Ok(true) po pobraniu całości, Ok(false) po anulowaniu.
-async fn run(t: Arc<Torrent>, out_dir: &Path, stats: Arc<Stats>) -> Result<bool> {
+async fn run(
+    t: Arc<Torrent>,
+    out_dir: &Path,
+    stats: Arc<Stats>,
+    limiter: Arc<RateLimiter>,
+) -> Result<Outcome> {
     if t.trackers.is_empty() {
         anyhow::bail!("torrent nie ma trackerów (DHT nie jest obsługiwane)");
     }
-    let mut storage = Storage::create(out_dir, &t)?;
-    let peer_id = make_peer_id();
-    let num_pieces = t.pieces.len();
+    let n = t.pieces.len();
+    let (storage, existed) = Storage::open(out_dir, &t)?;
+    let storage = Arc::new(storage);
 
-    let queue: Queue = Arc::new(Mutex::new((0..num_pieces).collect()));
-    let active: Active = Arc::new(Mutex::new(HashSet::new()));
-    let (piece_tx, mut piece_rx) = mpsc::channel::<(usize, Vec<u8>)>(64);
+    // --- Wznawianie: plik .resume albo pełna weryfikacja tego, co jest na dysku ---
+    let mut have = vec![false; n];
+    if existed {
+        if let Some(bits) = storage::load_resume(&t.info_hash, out_dir, n) {
+            have = bits;
+        } else {
+            stats.set_state(State::Checking);
+            let (st, t2, s2) = (storage.clone(), t.clone(), stats.clone());
+            match tokio::task::spawn_blocking(move || verify(&st, &t2, &s2)).await?? {
+                Some(bits) => have = bits,
+                None => return Ok(Outcome::Paused),
+            }
+            storage::save_resume(&t.info_hash, out_dir, &have)?;
+        }
+    }
+    let mut done_count = have.iter().filter(|&&h| h).count();
+    stats.done_pieces.store(done_count, Relaxed);
+    let complete = done_count == n;
+    stats.set_state(if complete {
+        State::Seeding
+    } else {
+        State::Connecting
+    });
+
+    let (piece_tx, mut piece_rx) = mpsc::channel::<(usize, Vec<u8>)>(16);
     let (peers_tx, mut peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
+    let (have_tx, _) = broadcast::channel(1024);
+    let sh = Arc::new(Shared {
+        t: t.clone(),
+        peer_id: make_peer_id(),
+        storage: storage.clone(),
+        have: have.iter().map(|&h| AtomicBool::new(h)).collect(),
+        complete: AtomicBool::new(complete),
+        queue: Mutex::new((0..n).filter(|&i| !have[i]).collect()),
+        in_flight: Mutex::new(HashMap::new()),
+        piece_tx,
+        have_tx,
+        uploaded: stats.uploaded.clone(),
+        limiter,
+    });
+
+    // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
+    let incoming = Arc::new(AtomicUsize::new(0));
+    let mut port = 0u16;
+    for p in 6881..=6999u16 {
+        if let Ok(listener) = TcpListener::bind(("0.0.0.0", p)).await {
+            port = p;
+            let (sh, incoming) = (sh.clone(), incoming.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    if incoming.load(Relaxed) >= MAX_INCOMING {
+                        continue; // drop = rozłączenie
+                    }
+                    incoming.fetch_add(1, Relaxed);
+                    let (sh, inc) = (sh.clone(), incoming.clone());
+                    tokio::spawn(async move {
+                        let _ = peer::accept(stream, sh).await;
+                        inc.fetch_sub(1, Relaxed);
+                    });
+                }
+            });
+            break;
+        }
+    }
+    stats.listen_port.store(port as usize, Relaxed);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("mini-torrent/0.2")
+        .user_agent("mini-torrent/0.3")
         .build()?;
 
+    let active: Arc<Mutex<HashSet<SocketAddr>>> = Arc::default();
     let mut pool: VecDeque<SocketAddr> = VecDeque::new();
     let mut known: HashSet<SocketAddr> = HashSet::new();
-    let mut done = vec![false; num_pieces];
-    let mut done_count = 0usize;
     let mut last_announce: Option<Instant> = None;
+    let mut next_event = Event::Started;
+    let mut dirty = false;
+    let mut last_resume_save = Instant::now();
+    let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+
+    let save = |have_snapshot: Vec<bool>| {
+        let (st, hash, dir) = (storage.clone(), t.info_hash, out_dir.to_path_buf());
+        // Kolejność ma znaczenie: najpierw dane na dysk, potem zapis, że je mamy.
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            st.sync()?;
+            storage::save_resume(&hash, &dir, &have_snapshot)
+        })
+    };
+    let snapshot = |sh: &Shared| sh.have.iter().map(|h| h.load(Relaxed)).collect::<Vec<bool>>();
 
     loop {
         tokio::select! {
             Some((idx, data)) = piece_rx.recv() => {
-                if !done[idx] {
-                    storage.write_piece(idx, t.piece_length, &data)?;
-                    done[idx] = true;
-                    done_count += 1;
-                    stats.done_pieces.store(done_count, Relaxed);
-                    stats.downloaded.fetch_add(data.len() as u64, Relaxed);
-                    if stats.state() == State::Connecting {
-                        stats.set_state(State::Downloading);
-                    }
+                if sh.have[idx].load(Relaxed) {
+                    continue; // duplikat z końcówki
                 }
-                if done_count == num_pieces {
-                    storage.flush()?;
-                    return Ok(true);
+                storage.write_piece(idx, &data)?;
+                sh.have[idx].store(true, Relaxed);
+                let _ = sh.have_tx.send(idx);
+                done_count += 1;
+                dirty = true;
+                stats.done_pieces.store(done_count, Relaxed);
+                stats.downloaded.fetch_add(data.len() as u64, Relaxed);
+                if stats.state() == State::Connecting {
+                    stats.set_state(State::Downloading);
+                }
+                if done_count == n {
+                    sh.complete.store(true, Relaxed);
+                    *stats.download_secs.lock().unwrap() = Some(started.elapsed().as_secs_f64());
+                    stats.set_state(State::Seeding);
+                    save(snapshot(&sh)).await??;
+                    dirty = false;
+                    next_event = Event::Completed;
+                    last_announce = None; // od razu powiedz trackerom, że jesteśmy seedem
                 }
             }
             Some(peers) = peers_rx.recv() => {
@@ -139,146 +264,109 @@ async fn run(t: Arc<Torrent>, out_dir: &Path, stats: Arc<Stats>) -> Result<bool>
                 stats.known_peers.store(known.len(), Relaxed);
             }
             _ = tick.tick() => {
-                if stats.cancel.load(Relaxed) {
-                    storage.flush()?;
-                    return Ok(false);
+                if stats.stop.load(Relaxed) {
+                    save(snapshot(&sh)).await??;
+                    return Ok(if sh.complete.load(Relaxed) { Outcome::Stopped } else { Outcome::Paused });
                 }
-                let mut n_active = active.lock().unwrap().len();
+                if dirty && last_resume_save.elapsed() > RESUME_EVERY {
+                    save(snapshot(&sh)); // w tle
+                    dirty = false;
+                    last_resume_save = Instant::now();
+                }
 
-                let need_peers = pool.is_empty() && n_active < MAX_PEERS / 2;
+                let mut n_active = active.lock().unwrap().len();
+                let need_peers = pool.is_empty() && n_active < MAX_OUTGOING / 2;
                 let since = last_announce.map(|i| i.elapsed());
-                if since.is_none() || since > Some(REANNOUNCE) || (need_peers && since > Some(Duration::from_secs(20))) {
+                if since.is_none() || since > Some(REANNOUNCE) || (need_peers && since > Some(Duration::from_secs(if known.is_empty() { 10 } else { 30 }))) {
                     last_announce = Some(Instant::now());
                     if need_peers {
                         let act = active.lock().unwrap();
                         known.retain(|a| act.contains(a));
                     }
+                    let left = (n - done_count) as u64 * t.piece_length;
+                    let params = tracker::Params {
+                        port,
+                        downloaded: stats.downloaded.load(Relaxed),
+                        uploaded: stats.uploaded.load(Relaxed),
+                        left: left.min(t.total_length),
+                        event: next_event,
+                    };
+                    next_event = Event::None;
                     for url in t.trackers.clone() {
-                        let (client, t, tx) = (client.clone(), t.clone(), peers_tx.clone());
+                        let (client, t, tx, pid) = (client.clone(), t.clone(), peers_tx.clone(), sh.peer_id);
                         tokio::spawn(async move {
-                            if let Ok(peers) = tracker::announce(&client, &url, &t, &peer_id, LISTEN_PORT).await {
+                            if let Ok(peers) = tracker::announce(&client, &url, &t, &pid, params).await {
                                 let _ = tx.send(peers);
                             }
                         });
                     }
                 }
 
-                while n_active < MAX_PEERS {
+                while n_active < MAX_OUTGOING {
                     let Some(addr) = pool.pop_front() else { break };
                     if !active.lock().unwrap().insert(addr) {
                         continue;
                     }
                     n_active += 1;
-                    let (t, q, a, tx) = (t.clone(), queue.clone(), active.clone(), piece_tx.clone());
+                    let (sh, a) = (sh.clone(), active.clone());
                     tokio::spawn(async move {
-                        let _ = run_peer(addr, t, peer_id, q, tx).await;
+                        let _ = peer::connect(addr, sh).await;
                         a.lock().unwrap().remove(&addr);
                     });
                 }
-                stats.peers.store(n_active, Relaxed);
+                stats.peers.store(n_active + incoming.load(Relaxed), Relaxed);
             }
         }
     }
 }
 
-/// Obsługa jednego peera: bierze z kolejki części, które peer posiada, i je pobiera.
-async fn run_peer(
-    addr: SocketAddr,
-    t: Arc<Torrent>,
-    peer_id: [u8; 20],
-    queue: Queue,
-    tx: mpsc::Sender<(usize, Vec<u8>)>,
-) -> Result<()> {
-    let mut peer = Peer::connect(addr, &t.info_hash, &peer_id, t.pieces.len()).await?;
-    loop {
-        let idx = {
-            let mut q = queue.lock().unwrap();
-            match q.iter().position(|&i| peer.has[i]) {
-                Some(pos) => q.remove(pos).unwrap(),
-                None => return Ok(()),
-            }
-        };
-        match peer.download_piece(idx, t.piece_len(idx)).await {
-            Ok(data) if Sha1::digest(&data)[..] == t.pieces[idx] => {
-                tx.send((idx, data)).await.ok();
-            }
-            Ok(_) => {
-                queue.lock().unwrap().push_back(idx);
-                anyhow::bail!("zły hash części {idx} od {addr}");
-            }
-            Err(e) => {
-                queue.lock().unwrap().push_back(idx);
-                return Err(e);
-            }
-        }
-    }
-}
-
-/// Zapis części na dysk — część może zachodzić na kilka plików.
-struct Storage {
-    files: Vec<(Option<File>, u64, u64)>, // (plik, offset globalny, długość); None = wypełniacz
-}
-
-impl Storage {
-    fn create(out_dir: &Path, t: &Torrent) -> Result<Self> {
-        let mut files = Vec::new();
-        let mut offset = 0;
-        for f in &t.files {
-            if f.pad {
-                files.push((None, offset, f.length));
-                offset += f.length;
-                continue;
-            }
-            let path = out_dir.join(&f.path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let file = File::options()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .with_context(|| format!("nie mogę utworzyć {}", path.display()))?;
-            file.set_len(f.length)?;
-            files.push((Some(file), offset, f.length));
-            offset += f.length;
-        }
-        Ok(Storage { files })
-    }
-
-    fn write_piece(&mut self, index: usize, piece_length: u64, data: &[u8]) -> Result<()> {
-        let mut pos = index as u64 * piece_length;
-        let mut rest = data;
-        for (file, start, len) in &mut self.files {
-            if rest.is_empty() {
-                break;
-            }
-            let end = *start + *len;
-            if pos >= end {
-                continue;
-            }
-            let n = rest.len().min((end - pos) as usize);
-            if let Some(file) = file {
-                file.seek(SeekFrom::Start(pos - *start))?;
-                file.write_all(&rest[..n])?;
-            }
-            rest = &rest[n..];
-            pos += n as u64;
+/// Sprawdza SHA-1 każdej części na dysku (kilka wątków naraz). `None` = przerwane.
+fn verify(st: &Storage, t: &Torrent, stats: &Stats) -> Result<Option<Vec<bool>>> {
+    let n = t.pieces.len();
+    let threads = std::thread::available_parallelism()
+        .map(|x| x.get())
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let have: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| -> Result<()> {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| -> Result<()> {
+                    let mut buf = vec![0u8; t.piece_length as usize];
+                    loop {
+                        if stats.stop.load(Relaxed) {
+                            return Ok(());
+                        }
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= n {
+                            return Ok(());
+                        }
+                        let len = t.piece_len(i) as usize;
+                        st.read_at(i as u64 * t.piece_length, &mut buf[..len])?;
+                        if Sha1::digest(&buf[..len])[..] == t.pieces[i] {
+                            have[i].store(true, Relaxed);
+                        }
+                        stats.checked_pieces.fetch_add(1, Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("wątek weryfikacji padł"))??;
         }
         Ok(())
+    })?;
+    if stats.stop.load(Relaxed) {
+        return Ok(None);
     }
-
-    fn flush(&mut self) -> Result<()> {
-        for f in self.files.iter().filter_map(|(f, ..)| f.as_ref()) {
-            f.sync_all()?;
-        }
-        Ok(())
-    }
+    Ok(Some(have.into_iter().map(|h| h.into_inner()).collect()))
 }
 
 fn make_peer_id() -> [u8; 20] {
     use rand::Rng;
-    let mut id = *b"-MT0002-000000000000";
+    let mut id = *b"-MT0003-000000000000";
     let mut rng = rand::thread_rng();
     for b in &mut id[8..] {
         *b = rng.sample(rand::distributions::Alphanumeric);
