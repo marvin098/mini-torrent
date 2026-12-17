@@ -14,7 +14,7 @@ mod tracker;
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use engine::{State, Stats};
-use peer::RateLimiter;
+use peer::Limits;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,6 +55,8 @@ fn main() -> eframe::Result {
 struct Download {
     torrent: Arc<Torrent>,
     out_dir: PathBuf,
+    /// Które pliki pobierać (pusta lista = wszystkie).
+    wanted: Vec<bool>,
     stats: Arc<Stats>,
     down_history: VecDeque<f64>, // B/s, próbka co sekundę
     up_history: VecDeque<f64>,
@@ -62,10 +64,11 @@ struct Download {
 }
 
 impl Download {
-    fn new(torrent: Arc<Torrent>, out_dir: PathBuf, stats: Arc<Stats>) -> Self {
+    fn new(torrent: Arc<Torrent>, out_dir: PathBuf, wanted: Vec<bool>, stats: Arc<Stats>) -> Self {
         Download {
             torrent,
             out_dir,
+            wanted,
             stats,
             down_history: VecDeque::new(),
             up_history: VecDeque::new(),
@@ -89,16 +92,32 @@ struct App {
     out_dir: PathBuf,
     downloads: Vec<Download>,
     error: Option<String>,
-    limiter: Arc<RateLimiter>,
+    limits: Arc<Limits>,
     upload_limit_mb: f64,
+    download_limit_mb: f64,
+    saved_settings: String,
     steady_refresh: bool,
     closing: Option<Instant>,
     awake: bool,
+    picker: Option<FilePicker>,
 }
 
 enum Action {
     Remove(usize),
     Resume(usize),
+    PickFiles(usize),
+}
+
+/// Okno wyboru plików: dla nowego torrenta (przed startem) albo dla istniejącego.
+struct FilePicker {
+    torrent: Arc<Torrent>,
+    wanted: Vec<bool>,
+    target: PickTarget,
+}
+
+enum PickTarget {
+    New { data: Vec<u8>, out_dir: PathBuf },
+    Existing([u8; 20]),
 }
 
 impl App {
@@ -106,27 +125,92 @@ impl App {
         let out_dir = dirs::download_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        App {
+        let mut app = App {
             ctx,
             out_dir,
             downloads: Vec::new(),
             error: None,
-            limiter: Arc::new(RateLimiter::new()),
+            limits: Arc::new(Limits::default()),
             upload_limit_mb: 0.0,
+            download_limit_mb: 0.0,
+            saved_settings: String::new(),
             steady_refresh: true,
             closing: None,
             awake: false,
+            picker: None,
+        };
+        app.load_settings();
+        app
+    }
+
+    // --- ustawienia zapamiętane między uruchomieniami ---
+
+    fn settings_text(&self) -> String {
+        format!(
+            "out_dir={}\nupload_limit_mb={}\ndownload_limit_mb={}\nsteady_refresh={}\n",
+            self.out_dir.display(),
+            self.upload_limit_mb,
+            self.download_limit_mb,
+            self.steady_refresh
+        )
+    }
+
+    fn load_settings(&mut self) {
+        if let Ok(text) = fs::read_to_string(app_dir().join("settings.txt")) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                match k {
+                    "out_dir" if Path::new(v).is_dir() => self.out_dir = PathBuf::from(v),
+                    "upload_limit_mb" => self.upload_limit_mb = v.parse().unwrap_or(0.0),
+                    "download_limit_mb" => self.download_limit_mb = v.parse().unwrap_or(0.0),
+                    "steady_refresh" => self.steady_refresh = v != "false",
+                    _ => {}
+                }
+            }
+        }
+        self.saved_settings = self.settings_text();
+    }
+
+    /// Zapisuje ustawienia, jeśli coś się zmieniło (wołane co klatkę, więc tylko porównanie tekstu).
+    fn save_settings_if_changed(&mut self) {
+        let now = self.settings_text();
+        if now != self.saved_settings {
+            let _ =
+                fs::create_dir_all(app_dir()).and_then(|_| fs::write(app_dir().join("settings.txt"), &now));
+            self.saved_settings = now;
         }
     }
 
     fn add_torrent_file(&mut self, path: &Path) {
         match fs::read(path) {
-            Ok(data) => self.add_torrent(&data, self.out_dir.clone(), true),
+            Ok(data) => {
+                // Torrent z wieloma plikami: najpierw okno wyboru plików.
+                match Torrent::from_bytes(&data) {
+                    Ok(t) if t.files.iter().filter(|f| !f.pad).count() > 1 && !self.is_listed(&t) => {
+                        let wanted = vec![true; t.files.len()];
+                        self.picker = Some(FilePicker {
+                            torrent: Arc::new(t),
+                            wanted,
+                            target: PickTarget::New {
+                                data,
+                                out_dir: self.out_dir.clone(),
+                            },
+                        });
+                    }
+                    _ => self.add_torrent(&data, self.out_dir.clone(), true, Vec::new()),
+                }
+            }
             Err(e) => self.error = Some(format!("Nie udało się otworzyć {}: {e}", file_name(path))),
         }
     }
 
-    fn add_torrent(&mut self, data: &[u8], out_dir: PathBuf, start: bool) {
+    fn is_listed(&self, t: &Torrent) -> bool {
+        self.downloads.iter().any(|d| d.torrent.info_hash == t.info_hash)
+    }
+
+    fn add_torrent(&mut self, data: &[u8], out_dir: PathBuf, start: bool, wanted: Vec<bool>) {
         self.error = None;
         let t = match Torrent::from_bytes(data) {
             Ok(t) => Arc::new(t),
@@ -150,32 +234,98 @@ impl App {
         // Kopia .torrent w danych aplikacji — żeby po restarcie wszystko wróciło samo.
         let _ = fs::create_dir_all(torrents_dir()).and_then(|_| fs::write(saved_torrent(&t.info_hash), data));
         let stats = if start {
-            self.spawn(&t, &out_dir)
+            self.spawn(&t, &out_dir, &wanted)
         } else {
-            engine::idle(&t, &out_dir)
+            engine::idle(&t, &out_dir, &wanted)
         };
-        self.downloads.insert(0, Download::new(t, out_dir, stats));
+        self.downloads.insert(0, Download::new(t, out_dir, wanted, stats));
         self.save_session();
     }
 
-    fn spawn(&self, t: &Arc<Torrent>, out_dir: &Path) -> Arc<Stats> {
+    fn spawn(&self, t: &Arc<Torrent>, out_dir: &Path, wanted: &[bool]) -> Arc<Stats> {
         let ctx = self.ctx.clone();
         engine::start(
             t.clone(),
             out_dir.to_path_buf(),
-            self.limiter.clone(),
+            wanted.to_vec(),
+            self.limits.clone(),
             move || ctx.request_repaint(),
         )
     }
 
     fn resume(&mut self, i: usize) {
-        let (t, dir) = (
-            self.downloads[i].torrent.clone(),
-            self.downloads[i].out_dir.clone(),
-        );
-        let stats = self.spawn(&t, &dir);
-        self.downloads[i] = Download::new(t, dir, stats);
+        let d = &self.downloads[i];
+        let (t, dir, wanted) = (d.torrent.clone(), d.out_dir.clone(), d.wanted.clone());
+        let stats = self.spawn(&t, &dir, &wanted);
+        self.downloads[i] = Download::new(t, dir, wanted, stats);
         self.save_session();
+    }
+
+    /// Okno wyboru plików (jeśli otwarte).
+    fn file_picker(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.picker else { return };
+        let mut open = true;
+        let mut confirmed = false;
+        let t = p.torrent.clone();
+        egui::Window::new(format!("Pliki: {}", t.name))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Zaznacz wszystkie").clicked() {
+                        p.wanted.fill(true);
+                    }
+                    if ui.small_button("Odznacz wszystkie").clicked() {
+                        p.wanted.fill(false);
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (i, f) in t.files.iter().enumerate().filter(|(_, f)| !f.pad) {
+                        let name = f.path.components().skip(1).collect::<PathBuf>();
+                        ui.checkbox(
+                            &mut p.wanted[i],
+                            format!("{}  ({})", name.display(), human(f.length)),
+                        );
+                    }
+                });
+                let size: u64 = t
+                    .files
+                    .iter()
+                    .zip(&p.wanted)
+                    .filter(|(f, &w)| w && !f.pad)
+                    .map(|(f, _)| f.length)
+                    .sum();
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(format!("Wybrano: {}", human(size)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match p.target {
+                            PickTarget::New { .. } => "⬇ Pobierz",
+                            PickTarget::Existing(_) => "Zapisz",
+                        };
+                        if ui.button(label).clicked() {
+                            confirmed = true;
+                        }
+                    });
+                });
+            });
+        if confirmed {
+            let p = self.picker.take().unwrap();
+            match p.target {
+                PickTarget::New { data, out_dir } => self.add_torrent(&data, out_dir, true, p.wanted),
+                PickTarget::Existing(hash) => {
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.torrent.info_hash == hash) {
+                        d.wanted = p.wanted;
+                        d.stats = engine::idle(&d.torrent, &d.out_dir, &d.wanted);
+                    }
+                    self.save_session();
+                }
+            }
+        } else if !open {
+            self.picker = None;
+        }
     }
 
     fn remove(&mut self, i: usize) {
@@ -191,11 +341,13 @@ impl App {
         let mut out = String::new();
         for d in self.downloads.iter().rev() {
             let running = d.stats.state().is_running() && !d.stats.stop.load(Relaxed);
+            let wanted: String = d.wanted.iter().map(|&w| if w { '1' } else { '0' }).collect();
             out += &format!(
-                "{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\n",
                 hex(&d.torrent.info_hash),
                 running as u8,
-                d.out_dir.display()
+                d.out_dir.display(),
+                wanted
             );
         }
         let _ = fs::create_dir_all(app_dir()).and_then(|_| fs::write(app_dir().join("session.tsv"), out));
@@ -206,12 +358,14 @@ impl App {
             return;
         };
         for line in text.lines() {
-            let mut parts = line.splitn(3, '\t');
+            // hash \t działa \t folder [\t wybrane pliki jako 0/1]; folder nie zawiera tabulatorów
+            let mut parts = line.split('\t');
             let (Some(hash), Some(running), Some(dir)) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
+            let wanted = parts.next().unwrap_or("").chars().map(|c| c == '1').collect();
             if let Ok(data) = fs::read(torrents_dir().join(format!("{hash}.torrent"))) {
-                self.add_torrent(&data, PathBuf::from(dir), running == "1");
+                self.add_torrent(&data, PathBuf::from(dir), running == "1", wanted);
             }
         }
         self.error = None;
@@ -300,9 +454,15 @@ impl eframe::App for App {
 
         self.sample_speeds();
         self.update_keep_awake();
-        self.limiter
+        self.limits
+            .up
             .bytes_per_sec
             .store((self.upload_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.limits
+            .down
+            .bytes_per_sec
+            .store((self.download_limit_mb * 1024.0 * 1024.0) as u64, Relaxed);
+        self.save_settings_if_changed();
 
         // Stałe tempo klatek: monitory z VRR (G-Sync/FreeSync), zwłaszcza OLED, migoczą,
         // gdy aplikacja rysuje nieregularnie (dużo klatek przy ruchu myszy, potem cisza).
@@ -337,27 +497,11 @@ impl eframe::App for App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Limit wysyłania:");
-                ui.add(
-                    egui::DragValue::new(&mut self.upload_limit_mb)
-                        .range(0.0..=1000.0)
-                        .speed(0.1)
-                        .custom_formatter(|v, _| {
-                            if v <= 0.0 {
-                                "bez limitu".into()
-                            } else {
-                                format!("{v:.1} MB/s")
-                            }
-                        })
-                        .custom_parser(|s| {
-                            let num: String = s
-                                .chars()
-                                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
-                                .collect();
-                            Some(num.replace(',', ".").parse().unwrap_or(0.0))
-                        }),
-                )
-                .on_hover_text(
+                ui.label("Limit pobierania:");
+                limit_field(ui, &mut self.download_limit_mb)
+                    .on_hover_text("0 = bez limitu. Przydaje się, gdy pobieranie zabiera całe łącze innym.");
+                ui.label("wysyłania:");
+                limit_field(ui, &mut self.upload_limit_mb).on_hover_text(
                     "0 = bez limitu. Jeśli wysyłanie zapycha łącze, ustaw ok. 80% przepustowości uploadu.",
                 );
                 ui.separator();
@@ -390,9 +534,43 @@ impl eframe::App for App {
         match action {
             Some(Action::Remove(i)) => self.remove(i),
             Some(Action::Resume(i)) => self.resume(i),
+            Some(Action::PickFiles(i)) => {
+                let d = &self.downloads[i];
+                let mut wanted = d.wanted.clone();
+                wanted.resize(d.torrent.files.len(), true);
+                self.picker = Some(FilePicker {
+                    torrent: d.torrent.clone(),
+                    wanted,
+                    target: PickTarget::Existing(d.torrent.info_hash),
+                });
+            }
             None => {}
         }
+        self.file_picker(&ctx);
     }
+}
+
+/// Pole limitu prędkości w MB/s (0 = bez limitu).
+fn limit_field(ui: &mut egui::Ui, value: &mut f64) -> egui::Response {
+    ui.add(
+        egui::DragValue::new(value)
+            .range(0.0..=1000.0)
+            .speed(0.1)
+            .custom_formatter(|v, _| {
+                if v <= 0.0 {
+                    "bez limitu".into()
+                } else {
+                    format!("{v:.1} MB/s")
+                }
+            })
+            .custom_parser(|s| {
+                let num: String = s
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+                    .collect();
+                Some(num.replace(',', ".").parse().unwrap_or(0.0))
+            }),
+    )
 }
 
 fn drop_zone(ui: &mut egui::Ui, hovering: bool) {
@@ -430,9 +608,11 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
     let state = d.stats.state();
     let stopping = d.stats.stop.load(Relaxed) && state.is_running();
     let t = &d.torrent;
-    let total = t.pieces.len();
+    let total = d.stats.wanted_pieces.load(Relaxed).max(1);
+    let total_bytes = d.stats.wanted_bytes.load(Relaxed);
     let done = d.stats.done_pieces.load(Relaxed);
-    let have_bytes = (done as u64 * t.piece_length).min(t.total_length);
+    let have_bytes = (done as u64 * t.piece_length).min(total_bytes);
+    let multi = t.files.iter().filter(|f| !f.pad).count() > 1;
     let (down, up) = (avg(&d.down_history), avg(&d.up_history));
     let uploaded = d.stats.uploaded.load(Relaxed);
 
@@ -472,6 +652,15 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                             action = Some(Action::Resume(i));
                         }
                     }
+                    if multi
+                        && ui
+                            .add_enabled(!state.is_running(), egui::Button::new("📄 Pliki"))
+                            .on_hover_text("Wybór plików do pobrania (zatrzymaj torrent, żeby zmienić).")
+                            .on_disabled_hover_text("Zatrzymaj torrent, żeby zmienić wybór plików.")
+                            .clicked()
+                    {
+                        action = Some(Action::PickFiles(i));
+                    }
                     if ui.button("📂").on_hover_text("Otwórz folder").clicked() {
                         open_folder(&d.out_dir.join(t.files[0].path.components().next().unwrap()));
                     }
@@ -480,7 +669,7 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
 
             let (fraction, bar_color, bar_text) = if state == State::Checking {
                 let c = d.stats.checked_pieces.load(Relaxed);
-                let f = c as f32 / total as f32;
+                let f = c as f32 / t.pieces.len() as f32;
                 (
                     f,
                     Color32::from_gray(140),
@@ -500,7 +689,7 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                         "{:.1}%  ·  {} / {}",
                         f * 100.0,
                         human(have_bytes),
-                        human(t.total_length)
+                        human(total_bytes)
                     ),
                 )
             };
@@ -522,7 +711,7 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download) -> Option<Action> {
                 }
                 State::Downloading => {
                     let eta = if down > 1.0 {
-                        format_duration((t.total_length - have_bytes) as f64 / down)
+                        format_duration(total_bytes.saturating_sub(have_bytes) as f64 / down)
                     } else {
                         "—".into()
                     };
@@ -662,7 +851,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn human(bytes: u64) -> String {
+pub(crate) fn human(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = bytes as f64;
     let mut u = 0;

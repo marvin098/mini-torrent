@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use sha1::{Digest, Sha1};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,22 +41,32 @@ pub struct Shared {
     pub have: Vec<AtomicBool>,
     pub complete: AtomicBool,
     pub queue: Mutex<VecDeque<usize>>,
+    /// Części potrzebne dla wybranych plików.
+    pub wanted: Vec<bool>,
+    /// Ilu połączonych peerów ma daną część (do wyboru najrzadszych części).
+    pub availability: Vec<AtomicU32>,
     /// Ile sesji pobiera teraz daną część (w końcówce może być kilka naraz).
     pub in_flight: Mutex<HashMap<usize, usize>>,
     pub piece_tx: mpsc::Sender<(usize, Vec<u8>)>,
     pub have_tx: broadcast::Sender<usize>,
     pub uploaded: Arc<AtomicU64>,
-    pub limiter: Arc<RateLimiter>,
+    pub limits: Arc<Limits>,
 }
 
 impl Shared {
-    /// Wybiera część do pobrania od peera: najpierw z kolejki, a gdy kolejka pusta
+    /// Wybiera część do pobrania od peera: najpierw z kolejki (najrzadszą wśród peerów,
+    /// przy remisie tę bliżej początku), a gdy kolejka pusta
     /// (końcówka pobierania) — część, którą ktoś inny już pobiera, żeby nie czekać na najwolniejszego.
     fn take_piece(&self, peer_has: &[bool], not: Option<usize>) -> Option<usize> {
         let picked = {
             let mut q = self.queue.lock().unwrap();
             q.retain(|&i| !self.have[i].load(Relaxed));
-            q.iter().position(|&i| peer_has[i]).and_then(|pos| q.remove(pos))
+            q.iter()
+                .enumerate()
+                .filter(|&(_, &i)| peer_has[i])
+                .min_by_key(|&(pos, &i)| (self.availability[i].load(Relaxed), pos))
+                .map(|(pos, _)| pos)
+                .and_then(|pos| q.remove(pos))
         };
         let mut fl = self.in_flight.lock().unwrap();
         let idx = picked.or_else(|| {
@@ -65,7 +75,7 @@ impl Shared {
             }
             fl.keys()
                 .copied()
-                .filter(|&i| peer_has[i] && Some(i) != not && !self.have[i].load(Relaxed))
+                .filter(|&i| peer_has[i] && Some(i) != not && !self.have[i].load(Relaxed) && self.wanted[i])
                 .min_by_key(|i| fl[i])
         })?;
         *fl.entry(idx).or_insert(0) += 1;
@@ -81,17 +91,30 @@ impl Shared {
         });
         if left == Some(0) {
             fl.remove(&idx);
-            if !self.have[idx].load(Relaxed) {
+            if !self.have[idx].load(Relaxed) && self.wanted[idx] {
                 self.queue.lock().unwrap().push_front(idx);
             }
         }
     }
 }
 
-/// Prosty token bucket dla limitu wysyłania (wspólny dla wszystkich torrentów).
+/// Limity prędkości wspólne dla wszystkich torrentów.
+#[derive(Default)]
+pub struct Limits {
+    pub up: RateLimiter,
+    pub down: RateLimiter,
+}
+
+/// Prosty token bucket (0 bajtów/s = bez limitu).
 pub struct RateLimiter {
     pub bytes_per_sec: AtomicU64, // 0 = bez limitu
     state: Mutex<(f64, Instant)>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateLimiter {
@@ -209,7 +232,7 @@ impl Session {
     fn new(stream: TcpStream, sh: Arc<Shared>) -> Self {
         let (rd, wr) = stream.into_split();
         let (tx, msgs) = mpsc::channel(64);
-        let reader = tokio::spawn(read_loop(rd, tx));
+        let reader = tokio::spawn(read_loop(rd, tx, sh.limits.clone()));
         let n = sh.t.pieces.len();
         Session {
             sh,
@@ -232,6 +255,9 @@ impl Session {
         let result = self.main_loop().await;
         if let Some(job) = self.job.take() {
             self.sh.release_piece(job.index);
+        }
+        for (i, _) in self.peer_has.iter().enumerate().filter(|(_, &h)| h) {
+            self.sh.availability[i].fetch_sub(1, Relaxed);
         }
         self.reader.abort();
         result
@@ -291,7 +317,7 @@ impl Session {
                 .peer_has
                 .iter()
                 .enumerate()
-                .any(|(i, &p)| p && !self.sh.have[i].load(Relaxed))
+                .any(|(i, &p)| p && self.sh.wanted[i] && !self.sh.have[i].load(Relaxed))
     }
 
     fn update_interest(&mut self) {
@@ -370,9 +396,13 @@ impl Session {
             HAVE if payload.len() >= 4 => {
                 let i = u32::from_be_bytes(payload[..4].try_into()?) as usize;
                 if let Some(slot) = self.peer_has.get_mut(i) {
+                    if !*slot {
+                        self.sh.availability[i].fetch_add(1, Relaxed);
+                    }
                     *slot = true;
                     if !self.am_interested
                         && !self.sh.complete.load(Relaxed)
+                        && self.sh.wanted[i]
                         && !self.sh.have[i].load(Relaxed)
                     {
                         self.am_interested = true;
@@ -383,7 +413,13 @@ impl Session {
             BITFIELD => {
                 for (i, slot) in self.peer_has.iter_mut().enumerate() {
                     let byte = payload.get(i / 8).copied().unwrap_or(0);
-                    *slot = byte & (0x80 >> (i % 8)) != 0;
+                    let has = byte & (0x80 >> (i % 8)) != 0;
+                    match (*slot, has) {
+                        (false, true) => self.sh.availability[i].fetch_add(1, Relaxed),
+                        (true, false) => self.sh.availability[i].fetch_sub(1, Relaxed),
+                        _ => 0,
+                    };
+                    *slot = has;
                 }
                 self.update_interest();
             }
@@ -406,12 +442,14 @@ impl Session {
             || !self.sh.have[index].load(Relaxed)
             || len == 0
             || len > MAX_REQUEST
-            || begin + len > self.sh.t.piece_len(index)
+            || begin
+                .checked_add(len)
+                .is_none_or(|end| end > self.sh.t.piece_len(index))
         {
             return Ok(()); // nieprawidłowe albo czegoś nie mamy — ignorujemy
         }
         self.flush().await?;
-        self.sh.limiter.acquire(len as usize).await;
+        self.sh.limits.up.acquire(len as usize).await;
         let mut msg = Vec::with_capacity(8 + len as usize);
         msg.extend((index as u32).to_be_bytes());
         msg.extend(begin.to_be_bytes());
@@ -486,7 +524,7 @@ impl Session {
 }
 
 /// Osobne zadanie czytające wiadomości (czytanie nie jest „cancel-safe” w select!).
-async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>) {
+async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>, limits: Arc<Limits>) {
     let _ = async {
         loop {
             let mut len_buf = [0u8; 4];
@@ -499,11 +537,16 @@ async fn read_loop(mut rd: OwnedReadHalf, tx: mpsc::Sender<(u8, Vec<u8>)>) {
             if len > MAX_MSG {
                 bail!("za duża wiadomość");
             }
-            let mut buf = vec![0u8; len];
+            // Limit pobierania: przed odebraniem bloku danych czekamy na „żetony”.
+            // Gdy przestajemy czytać, TCP sam spowalnia peera.
+            let mut id = [0u8; 1];
+            timeout(Duration::from_secs(60), rd.read_exact(&mut id)).await??;
+            if id[0] == PIECE {
+                limits.down.acquire(len.saturating_sub(9)).await;
+            }
+            let mut buf = vec![0u8; len - 1];
             timeout(Duration::from_secs(60), rd.read_exact(&mut buf)).await??;
-            let id = buf[0];
-            buf.remove(0);
-            if tx.send((id, buf)).await.is_err() {
+            if tx.send((id[0], buf)).await.is_err() {
                 return Ok(());
             }
         }

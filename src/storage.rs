@@ -14,12 +14,13 @@ pub struct Storage {
 
 impl Storage {
     /// Otwiera/tworzy pliki. Zwraca też, czy jakieś dane już były na dysku (wtedy warto wznowić).
-    pub fn open(out_dir: &Path, t: &Torrent) -> Result<(Self, bool)> {
+    /// `open_files[i] == false` = plik pominięty (nie tworzymy go, odczyt daje zera).
+    pub fn open(out_dir: &Path, t: &Torrent, open_files: &[bool]) -> Result<(Self, bool)> {
         let mut files = Vec::new();
         let mut offset = 0;
         let mut existed = false;
-        for f in &t.files {
-            if f.pad {
+        for (i, f) in t.files.iter().enumerate() {
+            if f.pad || !open_files.get(i).copied().unwrap_or(true) {
                 files.push((None, offset, f.length));
                 offset += f.length;
                 continue;
@@ -69,7 +70,7 @@ impl Storage {
             }
             let n = rest.len().min((end - pos) as usize);
             if let Some(f) = file {
-                platform::write_all_at(f, &rest[..n], pos - start)?;
+                platform::write_all_at(f, &rest[..n], pos - start).map_err(disk_error)?;
             }
             rest = &rest[n..];
             pos += n as u64;
@@ -110,6 +111,24 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+/// Zamienia błąd zapisu na czytelny komunikat, gdy skończyło się miejsce na dysku.
+fn disk_error(e: std::io::Error) -> anyhow::Error {
+    // 112 = ERROR_DISK_FULL, 39 = ERROR_HANDLE_DISK_FULL (Windows), 28 = ENOSPC (Unix)
+    let full = e.kind() == std::io::ErrorKind::StorageFull
+        || matches!(e.raw_os_error(), Some(112 | 39) if cfg!(windows))
+        || matches!(e.raw_os_error(), Some(28) if cfg!(unix));
+    if full {
+        anyhow::anyhow!("dysk jest pełny — zwolnij miejsce i kliknij „Wznów”")
+    } else {
+        anyhow::Error::new(e).context("błąd zapisu na dysk")
+    }
+}
+
+/// Wolne miejsce (w bajtach) na dysku, na którym leży `path`. `None` = nie wiadomo.
+pub fn free_space(path: &Path) -> Option<u64> {
+    platform::free_space(path)
 }
 
 // ---------- plik wznawiania ----------
@@ -195,6 +214,9 @@ mod platform {
         f.read_exact_at(buf, off)
     }
     pub fn make_sparse(_f: &File) {} // na Linuksie/macOS pliki są rzadkie domyślnie
+    pub fn free_space(_path: &std::path::Path) -> Option<u64> {
+        None // poza Windowsem nie sprawdzamy (brak oficjalnego wsparcia)
+    }
 }
 
 #[cfg(windows)]
@@ -225,6 +247,22 @@ mod platform {
             off += n as u64;
         }
         Ok(())
+    }
+
+    pub fn free_space(path: &std::path::Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
     }
 
     /// Plik rzadki: NTFS nie musi zerować wszystkiego przed miejscem zapisu,

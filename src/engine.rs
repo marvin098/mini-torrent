@@ -1,7 +1,7 @@
 //! Silnik torrenta — działa na osobnym wątku z własnym runtime'em tokio,
 //! a stan wystawia przez `Stats` (atomiki), które GUI czyta co klatkę.
 
-use crate::peer::{self, RateLimiter, Shared};
+use crate::peer::{self, Limits, Shared};
 use crate::storage::{self, Storage};
 use crate::torrent::Torrent;
 use crate::tracker::{self, Event};
@@ -44,7 +44,11 @@ impl State {
 }
 
 pub struct Stats {
+    /// Pobrane części spośród potrzebnych (wybrane pliki).
     pub done_pieces: AtomicUsize,
+    /// Ile części potrzeba dla wybranych plików i ile to bajtów.
+    pub wanted_pieces: AtomicUsize,
+    pub wanted_bytes: AtomicU64,
     pub checked_pieces: AtomicUsize,
     /// Bajty pobrane w tej sesji (do liczenia prędkości).
     pub downloaded: AtomicU64,
@@ -74,6 +78,8 @@ enum Outcome {
 fn new_stats(state: State) -> Arc<Stats> {
     Arc::new(Stats {
         done_pieces: AtomicUsize::new(0),
+        wanted_pieces: AtomicUsize::new(0),
+        wanted_bytes: AtomicU64::new(0),
         checked_pieces: AtomicUsize::new(0),
         downloaded: AtomicU64::new(0),
         uploaded: Arc::new(AtomicU64::new(0)),
@@ -87,18 +93,39 @@ fn new_stats(state: State) -> Arc<Stats> {
 }
 
 /// Statystyki torrenta, który jest na liście, ale nie działa (postęp z pliku .resume).
-pub fn idle(t: &Torrent, out_dir: &Path) -> Arc<Stats> {
+pub fn idle(t: &Torrent, out_dir: &Path, wanted_files: &[bool]) -> Arc<Stats> {
     let n = t.pieces.len();
-    let done = storage::load_resume(&t.info_hash, out_dir, n).map_or(0, |b| b.iter().filter(|&&h| h).count());
-    let stats = new_stats(if done == n { State::Stopped } else { State::Paused });
+    let sel = t.select(wanted_files);
+    let have = storage::load_resume(&t.info_hash, out_dir, n).unwrap_or_else(|| vec![false; n]);
+    let done = (0..n)
+        .filter(|&i| have[i] && sel.pieces[i] && sel.readable[i])
+        .count();
+    let target = sel.pieces.iter().filter(|&&w| w).count();
+    let stats = new_stats(if done == target {
+        State::Stopped
+    } else {
+        State::Paused
+    });
     stats.done_pieces.store(done, Relaxed);
+    store_wanted(&stats, t, &sel.pieces);
     stats
+}
+
+fn store_wanted(stats: &Stats, t: &Torrent, wanted: &[bool]) {
+    let (mut count, mut bytes) = (0, 0);
+    for i in (0..wanted.len()).filter(|&i| wanted[i]) {
+        count += 1;
+        bytes += t.piece_len(i) as u64;
+    }
+    stats.wanted_pieces.store(count, Relaxed);
+    stats.wanted_bytes.store(bytes, Relaxed);
 }
 
 pub fn start(
     t: Arc<Torrent>,
     out_dir: PathBuf,
-    limiter: Arc<RateLimiter>,
+    wanted_files: Vec<bool>,
+    limits: Arc<Limits>,
     on_update: impl Fn() + Send + 'static,
 ) -> Arc<Stats> {
     let stats = new_stats(State::Connecting);
@@ -110,7 +137,7 @@ pub fn start(
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| {
-                let r = rt.block_on(run(t, &out_dir, s.clone(), limiter));
+                let r = rt.block_on(run(t, &out_dir, &wanted_files, s.clone(), limits));
                 rt.shutdown_background(); // zrywa wszystkie połączenia
                 r
             });
@@ -128,14 +155,19 @@ pub fn start(
 async fn run(
     t: Arc<Torrent>,
     out_dir: &Path,
+    wanted_files: &[bool],
     stats: Arc<Stats>,
-    limiter: Arc<RateLimiter>,
+    limits: Arc<Limits>,
 ) -> Result<Outcome> {
     if t.trackers.is_empty() {
         anyhow::bail!("torrent nie ma trackerów (DHT nie jest obsługiwane)");
     }
     let n = t.pieces.len();
-    let (storage, existed) = Storage::open(out_dir, &t)?;
+    let sel = t.select(wanted_files);
+    let wanted = sel.pieces;
+    store_wanted(&stats, &t, &wanted);
+    let target = wanted.iter().filter(|&&w| w).count();
+    let (storage, existed) = Storage::open(out_dir, &t, &sel.open_files)?;
     let storage = Arc::new(storage);
 
     // --- Wznawianie: plik .resume albo pełna weryfikacja tego, co jest na dysku ---
@@ -153,9 +185,29 @@ async fn run(
             storage::save_resume(&t.info_hash, out_dir, &have)?;
         }
     }
-    let mut done_count = have.iter().filter(|&&h| h).count();
+    // Części leżące częściowo w pominiętych plikach nie są na dysku w całości.
+    for (h, &r) in have.iter_mut().zip(&sel.readable) {
+        *h &= r;
+    }
+    let mut done_count = (0..n).filter(|&i| have[i] && wanted[i]).count();
+
+    // --- Wolne miejsce: pliki rzadkie nie rezerwują miejsca, więc sprawdzamy sami ---
+    let missing: u64 = (0..n)
+        .filter(|&i| !have[i] && wanted[i])
+        .map(|i| t.piece_len(i) as u64)
+        .sum();
+    if let Some(free) = storage::free_space(out_dir) {
+        const MARGIN: u64 = 64 * 1024 * 1024;
+        if free < missing + MARGIN {
+            anyhow::bail!(
+                "za mało miejsca na dysku: potrzeba {}, wolne {}",
+                crate::human(missing + MARGIN),
+                crate::human(free)
+            );
+        }
+    }
     stats.done_pieces.store(done_count, Relaxed);
-    let complete = done_count == n;
+    let complete = done_count == target;
     stats.set_state(if complete {
         State::Seeding
     } else {
@@ -163,6 +215,9 @@ async fn run(
     });
 
     let (piece_tx, mut piece_rx) = mpsc::channel::<(usize, Vec<u8>)>(16);
+    // Zapis na dysk w osobnym wątku, żeby wolny dysk (HDD) nie blokował obsługi sieci.
+    let (write_tx, mut written_rx) = spawn_writer(storage.clone());
+    let mut writing: HashSet<usize> = HashSet::new();
     let (peers_tx, mut peers_rx) = mpsc::unbounded_channel::<Vec<SocketAddr>>();
     let (have_tx, _) = broadcast::channel(1024);
     let sh = Arc::new(Shared {
@@ -171,12 +226,14 @@ async fn run(
         storage: storage.clone(),
         have: have.iter().map(|&h| AtomicBool::new(h)).collect(),
         complete: AtomicBool::new(complete),
-        queue: Mutex::new((0..n).filter(|&i| !have[i]).collect()),
+        queue: Mutex::new((0..n).filter(|&i| !have[i] && wanted[i]).collect()),
+        wanted: wanted.clone(),
+        availability: (0..n).map(|_| Default::default()).collect(),
         in_flight: Mutex::new(HashMap::new()),
         piece_tx,
         have_tx,
         uploaded: stats.uploaded.clone(),
-        limiter,
+        limits,
     });
 
     // --- Nasłuch połączeń przychodzących (seedowanie dla tych, którzy nas znajdą) ---
@@ -232,20 +289,26 @@ async fn run(
     loop {
         tokio::select! {
             Some((idx, data)) = piece_rx.recv() => {
-                if sh.have[idx].load(Relaxed) {
+                if sh.have[idx].load(Relaxed) || !writing.insert(idx) {
                     continue; // duplikat z końcówki
                 }
-                storage.write_piece(idx, &data)?;
-                sh.have[idx].store(true, Relaxed);
-                let _ = sh.have_tx.send(idx);
-                done_count += 1;
-                dirty = true;
-                stats.done_pieces.store(done_count, Relaxed);
                 stats.downloaded.fetch_add(data.len() as u64, Relaxed);
                 if stats.state() == State::Connecting {
                     stats.set_state(State::Downloading);
                 }
-                if done_count == n {
+                if write_tx.send((idx, data)).await.is_err() {
+                    anyhow::bail!("wątek zapisu na dysk przestał działać");
+                }
+            }
+            Some(res) = written_rx.recv() => {
+                let idx = res?;
+                writing.remove(&idx);
+                sh.have[idx].store(true, Relaxed);
+                let _ = sh.have_tx.send(idx);
+                done_count += wanted[idx] as usize;
+                dirty = true;
+                stats.done_pieces.store(done_count, Relaxed);
+                if done_count == target && !sh.complete.load(Relaxed) {
                     sh.complete.store(true, Relaxed);
                     *stats.download_secs.lock().unwrap() = Some(started.elapsed().as_secs_f64());
                     stats.set_state(State::Seeding);
@@ -283,7 +346,7 @@ async fn run(
                         let act = active.lock().unwrap();
                         known.retain(|a| act.contains(a));
                     }
-                    let left = (n - done_count) as u64 * t.piece_length;
+                    let left = (target - done_count) as u64 * t.piece_length;
                     let params = tracker::Params {
                         port,
                         downloaded: stats.downloaded.load(Relaxed),
@@ -318,6 +381,28 @@ async fn run(
             }
         }
     }
+}
+
+/// Wątek zapisujący części na dysk. Odsyła numer zapisanej części albo błąd (np. pełny dysk).
+#[allow(clippy::type_complexity)]
+fn spawn_writer(
+    storage: Arc<Storage>,
+) -> (
+    mpsc::Sender<(usize, Vec<u8>)>,
+    mpsc::UnboundedReceiver<Result<usize>>,
+) {
+    let (tx, mut rx) = mpsc::channel::<(usize, Vec<u8>)>(8);
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Some((idx, data)) = rx.blocking_recv() {
+            let res = storage.write_piece(idx, &data).map(|_| idx);
+            let failed = res.is_err();
+            if done_tx.send(res).is_err() || failed {
+                return;
+            }
+        }
+    });
+    (tx, done_rx)
 }
 
 /// Sprawdza SHA-1 każdej części na dysku (kilka wątków naraz). `None` = przerwane.
@@ -372,4 +457,165 @@ fn make_peer_id() -> [u8; 20] {
         *b = rng.sample(rand::distributions::Alphanumeric);
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn bstr(out: &mut Vec<u8>, s: &[u8]) {
+        out.extend(format!("{}:", s.len()).bytes());
+        out.extend_from_slice(s);
+    }
+
+    /// Buduje wieloplikowy .torrent z podanych plików (nazwa, zawartość).
+    pub fn make_torrent(name: &str, tracker: &str, piece_len: usize, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        let mut pieces = Vec::new();
+        for chunk in all.chunks(piece_len) {
+            pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let mut info = b"d5:filesl".to_vec();
+        for (fname, data) in files {
+            info.extend(format!("d6:lengthi{}e4:pathl", data.len()).bytes());
+            bstr(&mut info, fname.as_bytes());
+            info.extend(b"ee");
+        }
+        info.extend(b"e4:name");
+        bstr(&mut info, name.as_bytes());
+        info.extend(format!("12:piece lengthi{piece_len}e6:pieces").bytes());
+        bstr(&mut info, &pieces);
+        info.push(b'e');
+        let mut out = b"d8:announce".to_vec();
+        bstr(&mut out, tracker.as_bytes());
+        out.extend(b"4:info");
+        out.extend(info);
+        out.push(b'e');
+        out
+    }
+
+    /// Minimalny tracker HTTP: zapamiętuje porty i oddaje wszystkich jako 127.0.0.1.
+    async fn tiny_tracker() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ports: Arc<Mutex<Vec<u16>>> = Arc::default();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let ports = ports.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(p) = req.split("port=").nth(1) {
+                        let p: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(p) = p.parse::<u16>() {
+                            let mut v = ports.lock().unwrap();
+                            if !v.contains(&p) {
+                                v.push(p);
+                            }
+                        }
+                    }
+                    let mut compact = Vec::new();
+                    for p in ports.lock().unwrap().iter() {
+                        compact.extend([127, 0, 0, 1]);
+                        compact.extend(p.to_be_bytes());
+                    }
+                    let mut body = b"d8:intervali60e5:peers".to_vec();
+                    bstr(&mut body, &compact);
+                    body.push(b'e');
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}/announce")
+    }
+
+    fn wait_until(stats: &Stats, secs: u64, cond: impl Fn(&Stats) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if cond(stats) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downloads_from_local_seeder() {
+        swarm_test("all", vec![]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downloads_only_selected_file() {
+        swarm_test("sel", vec![false, true]).await;
+    }
+
+    async fn swarm_test(tag: &str, wanted: Vec<bool>) {
+        let tracker = tiny_tracker().await;
+        let rng_data =
+            |n: usize, seed: u8| -> Vec<u8> { (0..n).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect() };
+        let a = rng_data(100_000, 7);
+        let b = rng_data(250_123, 99);
+        let name = format!("mt-test-{tag}-{}", std::process::id());
+        let data = make_torrent(&name, &tracker, 32 * 1024, &[("a.bin", &a), ("sub_b.bin", &b)]);
+        let t = Arc::new(Torrent::from_bytes(&data).unwrap());
+
+        let root = std::env::temp_dir().join(&name);
+        let (seed_dir, leech_dir) = (root.join("seed"), root.join("leech"));
+        let _ = fs_remove(&root);
+        std::fs::create_dir_all(seed_dir.join(&name)).unwrap();
+        std::fs::write(seed_dir.join(&name).join("a.bin"), &a).unwrap();
+        std::fs::write(seed_dir.join(&name).join("sub_b.bin"), &b).unwrap();
+        std::fs::create_dir_all(&leech_dir).unwrap();
+        storage::delete_resume(&t.info_hash);
+
+        let limiter = Arc::new(Limits::default());
+        let seeder = start(t.clone(), seed_dir.clone(), vec![], limiter.clone(), || {});
+        let n = t.pieces.len();
+        let s2 = seeder.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || wait_until(&s2, 30, |s| s.state() == State::Seeding))
+                .await
+                .unwrap(),
+            "seeder nie wystartował: {:?}",
+            seeder.state()
+        );
+        storage::delete_resume(&t.info_hash); // leecher ma zacząć od zera
+        let leecher = start(t.clone(), leech_dir.clone(), vec![], limiter, || {});
+        let l2 = leecher.clone();
+        let ok =
+            tokio::task::spawn_blocking(move || wait_until(&l2, 60, |s| s.done_pieces.load(Relaxed) == n))
+                .await
+                .unwrap();
+        assert!(
+            ok,
+            "pobrano {}/{n}, stan {:?}",
+            leecher.done_pieces.load(Relaxed),
+            leecher.state()
+        );
+        seeder.stop.store(true, Relaxed);
+        leecher.stop.store(true, Relaxed);
+        let l3 = leecher.clone();
+        tokio::task::spawn_blocking(move || wait_until(&l3, 10, |s| !s.state().is_running()))
+            .await
+            .unwrap();
+
+        if wanted.first().copied().unwrap_or(true) {
+            assert_eq!(std::fs::read(leech_dir.join(&name).join("a.bin")).unwrap(), a);
+        }
+        assert_eq!(std::fs::read(leech_dir.join(&name).join("sub_b.bin")).unwrap(), b);
+        storage::delete_resume(&t.info_hash);
+        let _ = fs_remove(&root);
+    }
+
+    fn fs_remove(p: &Path) -> std::io::Result<()> {
+        std::fs::remove_dir_all(p)
+    }
 }
