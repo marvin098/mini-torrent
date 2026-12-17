@@ -29,7 +29,24 @@ const ACCENT: Color32 = Color32::from_rgb(222, 165, 132); // pobieranie — rdza
 const UPLOAD: Color32 = Color32::from_rgb(120, 170, 230); // wysyłanie — niebieski
 const DONE: Color32 = Color32::from_rgb(90, 180, 110);
 
+/// Port lokalny, na którym działająca kopia programu przyjmuje pliki od kolejnych uruchomień
+/// (dwuklik na .torrent przy otwartym oknie nie startuje drugiego programu).
+const INSTANCE_PORT: u16 = 47613;
+
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            // Program już działa: przekaż mu pliki i zakończ.
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT)) {
+                use std::io::Write;
+                let _ = s.write_all(format!("{}\n", args.join("\n")).as_bytes());
+                return Ok(());
+            }
+            None // port zajęty przez coś innego, działamy bez tego
+        }
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("mini-torrent")
@@ -45,8 +62,11 @@ fn main() -> eframe::Result {
             let mut app = App::new(cc.egui_ctx.clone());
             app.restore_session();
             // Plik podany jako argument ("Otwórz za pomocą…" albo upuszczony na ikonę .exe)
-            for arg in std::env::args().skip(1) {
-                app.add_torrent_file(Path::new(&arg));
+            for arg in &args {
+                app.open_arg(arg);
+            }
+            if let Some(l) = listener {
+                app.inbox = Some(listen_for_instances(l, cc.egui_ctx.clone()));
             }
             Ok(Box::new(app))
         }),
@@ -109,6 +129,11 @@ struct App {
     closing: Option<Instant>,
     awake: bool,
     picker: Option<FilePicker>,
+    /// Pliki przekazane przez kolejne uruchomienia programu.
+    inbox: Option<std::sync::mpsc::Receiver<String>>,
+    /// Torrenty, które właśnie się pobrały (do mignięcia paska zadań).
+    announced_done: std::collections::HashSet<[u8; 20]>,
+    info: Option<String>,
 }
 
 enum Action {
@@ -149,6 +174,9 @@ impl App {
             closing: None,
             awake: false,
             picker: None,
+            inbox: None,
+            announced_done: Default::default(),
+            info: None,
         };
         app.load_settings();
         app
@@ -219,12 +247,37 @@ impl App {
         }
     }
 
+    /// Argument z linii poleceń albo od drugiego uruchomienia: plik .torrent (lub link magnet).
+    fn open_arg(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return;
+        }
+        self.add_torrent_file(Path::new(arg));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Mignięcie paska zadań, gdy któryś torrent skończył się pobierać.
+    fn notify_finished(&mut self) {
+        for d in &self.downloads {
+            let finished = d.stats.download_secs.lock().unwrap().is_some();
+            if finished && self.announced_done.insert(d.torrent.info_hash) {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                self.info = Some(format!("✔ Pobrano „{}”.", d.torrent.name));
+            }
+        }
+    }
+
     fn is_listed(&self, t: &Torrent) -> bool {
         self.downloads.iter().any(|d| d.torrent.info_hash == t.info_hash)
     }
 
     fn add_torrent(&mut self, data: &[u8], out_dir: PathBuf, start: bool, wanted: Vec<bool>) {
         self.error = None;
+        self.info = None;
         let t = match Torrent::from_bytes(data) {
             Ok(t) => Arc::new(t),
             Err(e) => {
@@ -518,7 +571,16 @@ impl eframe::App for App {
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
+        let incoming: Vec<String> = self
+            .inbox
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for arg in incoming {
+            self.open_arg(&arg);
+        }
         self.sample_speeds();
+        self.notify_finished();
         self.run_queue();
         self.update_keep_awake();
         self.limits
@@ -544,6 +606,23 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("mini-torrent").color(ACCENT).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    #[cfg(windows)]
+                    if ui
+                        .button("🔗")
+                        .on_hover_text("Otwieraj pliki .torrent i linki magnet w mini-torrent")
+                        .clicked()
+                    {
+                        match register_file_types() {
+                            Ok(()) => {
+                                self.info = Some(
+                                    "Gotowe. Jeśli Windows dalej otwiera .torrent czymś innym: \
+                                     PPM na pliku → Otwórz za pomocą → mini-torrent → Zawsze."
+                                        .into(),
+                                )
+                            }
+                            Err(e) => self.error = Some(format!("Nie udało się ustawić skojarzeń: {e}")),
+                        }
+                    }
                     if ui.button("➕ Dodaj .torrent…").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("Torrent", &["torrent"])
@@ -587,6 +666,8 @@ impl eframe::App for App {
             });
             if let Some(err) = &self.error {
                 ui.colored_label(Color32::from_rgb(230, 90, 90), err);
+            } else if let Some(info) = &self.info {
+                ui.colored_label(DONE, info);
             }
             ui.add_space(6.0);
         });
@@ -971,6 +1052,70 @@ fn speed_chart(ui: &mut egui::Ui, down: &VecDeque<f64>, up: &VecDeque<f64>) {
 }
 
 // ---------- pomocnicze ----------
+
+/// Odbiera ścieżki od kolejnych uruchomień programu (po jednej w linii).
+fn listen_for_instances(l: std::net::TcpListener, ctx: egui::Context) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        for s in l.incoming().flatten() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut text = String::new();
+            let _ = s.take(64 * 1024).read_to_string(&mut text);
+            for line in text.lines() {
+                let _ = tx.send(line.to_string());
+            }
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// Rejestruje program jako domyślny dla plików .torrent i linków magnet (tylko dla
+/// bieżącego użytkownika, bez uprawnień administratora).
+#[cfg(windows)]
+fn register_file_types() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = format!("\"{}\" \"%1\"", exe.display());
+    let icon = format!("\"{}\",0", exe.display());
+    let c = r"HKCU\Software\Classes";
+    let entries: [(String, &str, &str); 7] = [
+        (format!(r"{c}\.torrent"), "", "mini-torrent.torrent"),
+        (format!(r"{c}\mini-torrent.torrent"), "", "Plik torrent"),
+        (format!(r"{c}\mini-torrent.torrent\DefaultIcon"), "", &icon),
+        (format!(r"{c}\mini-torrent.torrent\shell\open\command"), "", &cmd),
+        (format!(r"{c}\magnet"), "", "URL:Magnet link"),
+        (format!(r"{c}\magnet"), "URL Protocol", ""),
+        (format!(r"{c}\magnet\shell\open\command"), "", &cmd),
+    ];
+    for (key, name, value) in entries {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("reg");
+        c.args(["add", &key, "/f", "/t", "REG_SZ", "/d", value]);
+        if name.is_empty() {
+            c.arg("/ve");
+        } else {
+            c.args(["/v", name]);
+        }
+        let out = c
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| e.to_string())?; // bez okna konsoli
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+    }
+    // Powiadom Eksplorator o zmianie skojarzeń.
+    unsafe {
+        windows_sys::Win32::UI::Shell::SHChangeNotify(
+            windows_sys::Win32::UI::Shell::SHCNE_ASSOCCHANGED,
+            windows_sys::Win32::UI::Shell::SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+    Ok(())
+}
 
 fn app_dir() -> PathBuf {
     dirs::data_local_dir()
