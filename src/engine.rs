@@ -69,7 +69,27 @@ pub struct Stats {
     pub have_map: Mutex<Vec<bool>>,
     /// Stan przekierowania portu na routerze (UPnP / NAT-PMP), do pokazania w GUI.
     pub port_status: Mutex<String>,
+    /// Wynik pełnego sprawdzenia plików („Sprawdź pliki”), gdy było robione przy tym starcie.
+    pub check_report: Mutex<Option<CheckReport>>,
     state: Mutex<State>,
+}
+
+/// Wynik sprawdzenia SHA-1 wszystkich części: które wybrane pliki mają brakujące lub złe części.
+#[derive(Clone, Debug)]
+pub struct CheckReport {
+    /// Ile wybranych plików sprawdzono.
+    pub files: usize,
+    /// Pliki z błędami: ścieżka w torrencie i liczba złych/brakujących części.
+    pub bad: Vec<(String, usize)>,
+}
+
+/// Jak uruchomić torrent.
+#[derive(Clone, Copy, Default)]
+pub struct StartOptions {
+    /// Pomiń plik .resume i sprawdź SHA-1 każdej części na dysku.
+    pub full_check: bool,
+    /// Po sprawdzeniu, gdy wszystko jest w porządku, zatrzymaj (zamiast seedować).
+    pub stop_if_complete: bool,
 }
 
 impl Stats {
@@ -102,6 +122,7 @@ fn new_stats(state: State) -> Arc<Stats> {
         peer_map: Arc::default(),
         have_map: Mutex::new(Vec::new()),
         port_status: Mutex::new(String::new()),
+        check_report: Mutex::new(None),
         state: Mutex::new(state),
     })
 }
@@ -136,6 +157,7 @@ fn store_wanted(stats: &Stats, t: &Torrent, wanted: &[bool]) {
     stats.wanted_bytes.store(bytes, Relaxed);
 }
 
+#[cfg(test)]
 pub fn start(
     t: Arc<Torrent>,
     out_dir: PathBuf,
@@ -143,7 +165,29 @@ pub fn start(
     limits: Arc<Limits>,
     on_update: impl Fn() + Send + 'static,
 ) -> Arc<Stats> {
-    let stats = new_stats(State::Connecting);
+    start_with(
+        t,
+        out_dir,
+        wanted_files,
+        limits,
+        StartOptions::default(),
+        on_update,
+    )
+}
+
+pub fn start_with(
+    t: Arc<Torrent>,
+    out_dir: PathBuf,
+    wanted_files: Vec<bool>,
+    limits: Arc<Limits>,
+    opts: StartOptions,
+    on_update: impl Fn() + Send + 'static,
+) -> Arc<Stats> {
+    let stats = new_stats(if opts.full_check {
+        State::Checking
+    } else {
+        State::Connecting
+    });
     let s = stats.clone();
     std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_multi_thread()
@@ -152,7 +196,7 @@ pub fn start(
             .build()
             .map_err(anyhow::Error::from)
             .and_then(|rt| {
-                let r = rt.block_on(run(t, &out_dir, &wanted_files, s.clone(), limits));
+                let r = rt.block_on(run(t, &out_dir, &wanted_files, s.clone(), limits, opts));
                 rt.shutdown_background(); // zrywa wszystkie połączenia
                 r
             });
@@ -174,6 +218,7 @@ async fn run(
     wanted_files: &[bool],
     stats: Arc<Stats>,
     limits: Arc<Limits>,
+    opts: StartOptions,
 ) -> Result<Outcome> {
     if t.trackers.is_empty() && t.private {
         anyhow::bail!("prywatny torrent bez trackerów — nie ma skąd wziąć peerów");
@@ -188,7 +233,10 @@ async fn run(
 
     // --- Wznawianie: plik .resume albo pełna weryfikacja tego, co jest na dysku ---
     let mut have = vec![false; n];
-    if existed {
+    if opts.full_check {
+        storage::delete_resume(&t.info_hash);
+    }
+    if existed || opts.full_check {
         if let Some(bits) = storage::load_resume(&t.info_hash, out_dir, n) {
             have = bits;
         } else {
@@ -206,6 +254,14 @@ async fn run(
         *h &= r;
     }
     let mut done_count = (0..n).filter(|&i| have[i] && wanted[i]).count();
+    if opts.full_check {
+        *stats.check_report.lock().unwrap() = Some(check_report(&t, &sel.open_files, &have));
+        if opts.stop_if_complete && done_count == target {
+            stats.done_pieces.store(done_count, Relaxed);
+            *stats.have_map.lock().unwrap() = have;
+            return Ok(Outcome::Stopped);
+        }
+    }
 
     // --- Wolne miejsce: pliki rzadkie nie rezerwują miejsca, więc sprawdzamy sami ---
     let missing: u64 = (0..n)
@@ -542,6 +598,29 @@ fn spawn_writer(
     (tx, done_rx)
 }
 
+/// Które otwarte (wybrane) pliki mają części, których nie ma albo nie zgadza się ich SHA-1.
+fn check_report(t: &Torrent, open_files: &[bool], have: &[bool]) -> CheckReport {
+    let pl = t.piece_length;
+    let (mut files, mut bad, mut off) = (0, Vec::new(), 0u64);
+    for (i, f) in t.files.iter().enumerate() {
+        let start = off;
+        off += f.length;
+        if f.pad || f.length == 0 || !open_files.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        files += 1;
+        let range = (start / pl) as usize..=((start + f.length - 1) / pl) as usize;
+        let missing = have[range].iter().filter(|&&h| !h).count();
+        if missing > 0 {
+            // W torrencie wieloplikowym pierwsza część ścieżki to folder torrenta.
+            let rel: PathBuf = f.path.components().skip(1).collect();
+            let name = if rel.as_os_str().is_empty() { &f.path } else { &rel };
+            bad.push((name.display().to_string(), missing));
+        }
+    }
+    CheckReport { files, bad }
+}
+
 /// Sprawdza SHA-1 każdej części na dysku (kilka wątków naraz). `None` = przerwane.
 fn verify(st: &Storage, t: &Torrent, stats: &Stats) -> Result<Option<Vec<bool>>> {
     let n = t.pieces.len();
@@ -762,5 +841,63 @@ mod tests {
 
     fn fs_remove(p: &Path) -> std::io::Result<()> {
         std::fs::remove_dir_all(p)
+    }
+
+    #[test]
+    fn full_check_reports_damaged_file() {
+        let name = format!("mt-check-{}", std::process::id());
+        let a: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
+        let b: Vec<u8> = (0..90_000u32).map(|i| (i * 13) as u8).collect();
+        let data = make_torrent(
+            &name,
+            "http://127.0.0.1:1/announce",
+            16 * 1024,
+            &[("a.bin", &a), ("b.bin", &b)],
+        );
+        let t = Arc::new(Torrent::from_bytes(&data).unwrap());
+        let root = std::env::temp_dir().join(&name);
+        let _ = fs_remove(&root);
+        std::fs::create_dir_all(root.join(&name)).unwrap();
+        std::fs::write(root.join(&name).join("a.bin"), &a).unwrap();
+        std::fs::write(root.join(&name).join("b.bin"), &b).unwrap();
+        let opts = StartOptions {
+            full_check: true,
+            stop_if_complete: true,
+        };
+        let run = || {
+            start_with(
+                t.clone(),
+                root.clone(),
+                vec![],
+                Arc::new(Limits::default()),
+                opts,
+                || {},
+            )
+        };
+
+        // Wszystko na miejscu: raport bez błędów, torrent sam się zatrzymuje.
+        let s = run();
+        assert!(
+            wait_until(&s, 30, |s| !s.state().is_running()),
+            "stan {:?}",
+            s.state()
+        );
+        assert_eq!(s.state(), State::Stopped);
+        let r = s.check_report.lock().unwrap().clone().unwrap();
+        assert_eq!((r.files, r.bad.len()), (2, 0));
+
+        // Jeden bajt zmieniony w b.bin: raport wskazuje ten plik, a torrent próbuje go dociągnąć.
+        let mut b2 = b.clone();
+        b2[50_000] ^= 0xff;
+        std::fs::write(root.join(&name).join("b.bin"), &b2).unwrap();
+        let s = run();
+        assert!(wait_until(&s, 30, |s| s.check_report.lock().unwrap().is_some()));
+        let r = s.check_report.lock().unwrap().clone().unwrap();
+        assert_eq!(r.bad, vec![("b.bin".to_string(), 1)]);
+        assert_ne!(s.state(), State::Stopped);
+        s.stop.store(true, Relaxed);
+        assert!(wait_until(&s, 10, |s| !s.state().is_running()));
+        storage::delete_resume(&t.info_hash);
+        let _ = fs_remove(&root);
     }
 }
