@@ -510,7 +510,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn downloads_from_local_seeder() {
         let tracker = tiny_tracker().await;
-        let mut rng_data =
+        let rng_data =
             |n: usize, seed: u8| -> Vec<u8> { (0..n).map(|i| (i as u8).wrapping_mul(31) ^ seed).collect() };
         let a = rng_data(100_000, 7);
         let b = rng_data(250_123, 99);
