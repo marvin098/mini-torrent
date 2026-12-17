@@ -6,6 +6,9 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
 
 ### Dodane
 
+- Przycisk „Sprawdź pliki” przy pobranym w 100% torrencie: przelicza SHA-1 każdej części na
+  dysku i pokazuje, czy wszystkie pliki są kompletne albo które mają brakujące lub uszkodzone
+  części; te części pobiera ponownie.
 - Okno „Seedy i leechy” (ikona tętna w górnym pasku, przy każdym torrencie, w okienku magnet
   i w wyborze plików): liczba seedów, leechów i ukończonych pobrań przed dodaniem torrenta.
   Scrape każdego trackera osobno (HTTP przez `/scrape` z zapasowym announce, UDP wg BEP 15)

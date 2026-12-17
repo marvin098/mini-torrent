@@ -94,6 +94,8 @@ struct Download {
     queued: bool,
     /// Prędkości peerów: adres → (pobrane, wysłane, ⬇ B/s, ⬆ B/s).
     peer_rates: HashMap<SocketAddr, (u64, u64, f64, f64)>,
+    /// „Sprawdź pliki” czeka, aż seedowanie się zatrzyma.
+    check_after_stop: bool,
 }
 
 impl Download {
@@ -108,6 +110,7 @@ impl Download {
             last_sample: (Instant::now(), 0, 0),
             queued: false,
             peer_rates: HashMap::new(),
+            check_after_stop: false,
         }
     }
 }
@@ -165,6 +168,7 @@ enum Action {
     Unqueue(usize),
     Toggle(usize),
     Health(usize),
+    Check(usize),
 }
 
 /// Filtr listy w pasku górnym.
@@ -478,14 +482,63 @@ impl App {
     }
 
     fn spawn(&self, t: &Arc<Torrent>, out_dir: &Path, wanted: &[bool]) -> Arc<Stats> {
+        self.spawn_with(t, out_dir, wanted, engine::StartOptions::default())
+    }
+
+    fn spawn_with(
+        &self,
+        t: &Arc<Torrent>,
+        out_dir: &Path,
+        wanted: &[bool],
+        opts: engine::StartOptions,
+    ) -> Arc<Stats> {
         let ctx = self.ctx.clone();
-        engine::start(
+        engine::start_with(
             t.clone(),
             out_dir.to_path_buf(),
             wanted.to_vec(),
             self.limits.clone(),
+            opts,
             move || ctx.request_repaint(),
         )
+    }
+
+    /// „Sprawdź pliki”: pełne sprawdzenie SHA-1 z dysku. Seedujący torrent najpierw się zatrzymuje,
+    /// a po sprawdzeniu seeduje dalej; zatrzymany po sprawdzeniu znów stoi (chyba że czegoś brakuje,
+    /// wtedy dociąga brakujące części).
+    fn check_files(&mut self, i: usize) {
+        let d = &mut self.downloads[i];
+        let state = d.stats.state();
+        if state.is_running() {
+            d.check_after_stop = true;
+            d.stats.stop.store(true, Relaxed);
+            return;
+        }
+        let stop_if_complete = !d.check_after_stop;
+        let (t, dir, wanted) = (d.torrent.clone(), d.out_dir.clone(), d.wanted.clone());
+        let opts = engine::StartOptions {
+            full_check: true,
+            stop_if_complete,
+        };
+        let stats = self.spawn_with(&t, &dir, &wanted, opts);
+        self.downloads[i] = Download::new(t, dir, wanted, stats);
+        self.save_session();
+    }
+
+    /// Uruchamia sprawdzenia, które czekały na zatrzymanie seedowania.
+    fn run_pending_checks(&mut self) {
+        if self.closing.is_some() {
+            return;
+        }
+        let ready: Vec<usize> = (0..self.downloads.len())
+            .filter(|&i| {
+                let d = &self.downloads[i];
+                d.check_after_stop && !d.stats.state().is_running()
+            })
+            .collect();
+        for i in ready {
+            self.check_files(i);
+        }
     }
 
     fn active_count(&self) -> usize {
@@ -991,6 +1044,7 @@ impl eframe::App for App {
         self.sample_speeds();
         self.notify_finished();
         self.run_queue();
+        self.run_pending_checks();
         self.update_keep_awake();
         self.limits
             .up
@@ -1134,6 +1188,7 @@ impl eframe::App for App {
         match action {
             Some(Action::Remove(i)) => self.remove(i),
             Some(Action::Resume(i)) => self.resume(i),
+            Some(Action::Check(i)) => self.check_files(i),
             Some(Action::Unqueue(i)) => {
                 self.downloads[i].queued = false;
                 self.save_session();
@@ -1614,6 +1669,14 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download, open: bool) -> Optio
                 {
                     action = Some(Action::Health(i));
                 }
+                let complete = done >= total && total_bytes > 0;
+                if complete && !stopping && state != State::Checking && !d.check_after_stop {
+                    let tip = "Sprawdź pliki: przelicza SHA-1 każdej części na dysku i pokazuje, \
+                               czy wszystkie pliki są kompletne. Uszkodzone części pobierze ponownie.";
+                    if theme::icon_button(ui, Icon::Check, tip, true, false).clicked() {
+                        action = Some(Action::Check(i));
+                    }
+                }
                 if theme::icon_button(ui, Icon::Folder, "Otwórz folder", true, false).clicked() {
                     open_folder(&d.out_dir.join(t.files[0].path.components().next().unwrap()));
                 }
@@ -1769,6 +1832,11 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download, open: bool) -> Optio
                     ui.label(RichText::new(p).size(12.0).color(tail_color));
                 }
             });
+            if state != State::Checking {
+                if let Some(r) = d.stats.check_report.lock().unwrap().as_ref() {
+                    check_report_line(ui, r, &state);
+                }
+            }
 
             if open {
                 ui.add_space(2.0);
@@ -1779,6 +1847,58 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download, open: bool) -> Optio
         });
     });
     action
+}
+
+/// Wynik „Sprawdź pliki”: wszystko w porządku albo lista plików z brakującymi częściami.
+fn check_report_line(ui: &mut egui::Ui, r: &engine::CheckReport, state: &State) {
+    if r.bad.is_empty() {
+        let files = match r.files {
+            1 => "plik jest kompletny".to_string(),
+            n => format!("wszystkie pliki ({n}) są kompletne"),
+        };
+        ui.label(
+            RichText::new(format!("✔ Sprawdzono: {files}, sumy SHA-1 się zgadzają."))
+                .size(12.0)
+                .color(DONE),
+        );
+        return;
+    }
+    let missing: usize = r.bad.iter().map(|b| b.1).sum();
+    let what = if matches!(state, State::Downloading | State::Connecting) {
+        "pobieram je ponownie"
+    } else {
+        "wznów torrent, żeby je dociągnąć"
+    };
+    ui.label(
+        RichText::new(format!(
+            "Sprawdzono: {} z {} plików ma brakujące lub uszkodzone części ({missing}), {what}:",
+            r.bad.len(),
+            r.files
+        ))
+        .size(12.0)
+        .color(ERROR),
+    );
+    const SHOW: usize = 8;
+    for (name, n) in r.bad.iter().take(SHOW) {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{name}  ·  części: {n}"))
+                        .size(12.0)
+                        .color(TEXT2),
+                )
+                .truncate(),
+            );
+        });
+    }
+    if r.bad.len() > SHOW {
+        ui.label(
+            RichText::new(format!("…i {} więcej", r.bad.len() - SHOW))
+                .size(12.0)
+                .color(MUTED),
+        );
+    }
 }
 
 fn magnet_card(ui: &mut egui::Ui, j: &MagnetJob) {
