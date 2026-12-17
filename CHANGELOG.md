@@ -6,6 +6,10 @@ Wszystkie istotne zmiany w projekcie. Format oparty na [Keep a Changelog](https:
 
 ### Dodane
 
+- Okno „Seedy i leechy” (ikona tętna w górnym pasku, przy każdym torrencie, w okienku magnet
+  i w wyborze plików): liczba seedów, leechów i ukończonych pobrań przed dodaniem torrenta.
+  Scrape każdego trackera osobno (HTTP przez `/scrape` z zapasowym announce, UDP wg BEP 15)
+  oraz DHT scrape (BEP 33) z liczbą znalezionych peerów. Po sprawdzeniu można od razu „Dodaj”.
 - Przełącznik „Nie wysyłaj” w ustawieniach (czerwony, z ostrzeżeniem, że może spowolnić
   pobieranie); gdy włączony, wszyscy peery są dławieni, a pasek stanu pokazuje „↑ wyłączone”.
 

@@ -8,6 +8,7 @@
 mod bencode;
 mod dht;
 mod engine;
+mod health;
 mod magnet;
 mod mse;
 mod nat;
@@ -153,6 +154,8 @@ struct App {
     /// Torrenty z rozwiniętymi szczegółami.
     expanded: std::collections::HashSet<[u8; 20]>,
     show_settings: bool,
+    /// Okno „Seedy i leechy”.
+    health: Option<HealthWindow>,
 }
 
 enum Action {
@@ -161,6 +164,7 @@ enum Action {
     PickFiles(usize),
     Unqueue(usize),
     Toggle(usize),
+    Health(usize),
 }
 
 /// Filtr listy w pasku górnym.
@@ -198,6 +202,22 @@ struct FilePicker {
     target: PickTarget,
 }
 
+/// Okno „Seedy i leechy”: stan roju torrenta albo linku magnet, bez pobierania.
+struct HealthWindow {
+    /// Okno otwarte z paska: pokazujemy pole na link i wybór pliku.
+    free: bool,
+    input: String,
+    check: Option<health::Check>,
+    /// To, co można dodać do listy po sprawdzeniu.
+    source: Option<HealthSource>,
+    error: Option<String>,
+}
+
+enum HealthSource {
+    Magnet(String),
+    File(Vec<u8>),
+}
+
 enum PickTarget {
     New { data: Vec<u8>, out_dir: PathBuf },
     Existing([u8; 20]),
@@ -233,6 +253,7 @@ impl App {
             filter: Filter::All,
             expanded: Default::default(),
             show_settings: false,
+            health: None,
         };
         app.load_settings();
         app.steady_flag.store(app.steady_refresh, Relaxed);
@@ -511,6 +532,7 @@ impl App {
         };
         let mut open = true;
         let mut add = false;
+        let mut check = false;
         egui::Window::new("Dodaj link magnet")
             .collapsible(false)
             .resizable(false)
@@ -528,12 +550,19 @@ impl App {
                     ui.weak("Metadane pobiorą się od peerów (trackery z linku + DHT).");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         add = ui.button("Dodaj").clicked() || enter;
+                        check = ui
+                            .button("Sprawdź seedy")
+                            .on_hover_text("Ile seedów i leechów ma ten link, zanim go dodasz")
+                            .clicked();
                     });
                 });
             });
         if add {
             let link = self.magnet_input.take().unwrap_or_default();
             self.add_magnet(&link);
+        } else if check {
+            let link = self.magnet_input.take().unwrap_or_default();
+            self.check_magnet(&link, false);
         } else if !open {
             self.magnet_input = None;
         }
@@ -544,6 +573,7 @@ impl App {
         let Some(p) = &mut self.picker else { return };
         let mut open = true;
         let mut confirmed = false;
+        let mut check = false;
         let t = p.torrent.clone();
         egui::Window::new(format!("Pliki: {}", t.name))
             .collapsible(false)
@@ -579,6 +609,14 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(format!("Wybrano: {}", human(size)));
+                    if matches!(p.target, PickTarget::New { .. })
+                        && ui
+                            .small_button("Sprawdź seedy")
+                            .on_hover_text("Ile seedów i leechów ma ten torrent")
+                            .clicked()
+                    {
+                        check = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = match p.target {
                             PickTarget::New { .. } => "⬇ Pobierz",
@@ -590,6 +628,9 @@ impl App {
                     });
                 });
             });
+        if check {
+            self.check_torrent(&t, None, false);
+        }
         if confirmed {
             let p = self.picker.take().unwrap();
             match p.target {
@@ -604,6 +645,181 @@ impl App {
             }
         } else if !open {
             self.picker = None;
+        }
+    }
+
+    // --- okno „Seedy i leechy” ---
+
+    fn open_health(&mut self) {
+        if self.health.as_ref().is_some_and(|h| h.free) {
+            self.health = None; // drugi klik zamyka
+            return;
+        }
+        self.health = Some(HealthWindow {
+            free: true,
+            input: String::new(),
+            check: None,
+            source: None,
+            error: None,
+        });
+    }
+
+    fn health_window_mut(&mut self, free: bool) -> &mut HealthWindow {
+        let w = self.health.get_or_insert_with(|| HealthWindow {
+            free,
+            input: String::new(),
+            check: None,
+            source: None,
+            error: None,
+        });
+        w.error = None;
+        w
+    }
+
+    fn check_magnet(&mut self, link: &str, free: bool) {
+        let ctx = self.ctx.clone();
+        let w = self.health_window_mut(free);
+        match magnet::Magnet::parse(link) {
+            Ok(m) => {
+                w.check = Some(health::Check::start(
+                    m.display_name(),
+                    m.info_hash,
+                    &m.trackers,
+                    ctx,
+                ));
+                w.source = Some(HealthSource::Magnet(link.trim().to_owned()));
+            }
+            Err(e) => w.error = Some(format!("Zły link magnet: {e:#}")),
+        }
+    }
+
+    /// `source` = bajty pliku, gdy torrent można potem dodać prosto z okna.
+    fn check_torrent(&mut self, t: &Torrent, data: Option<Vec<u8>>, free: bool) {
+        let ctx = self.ctx.clone();
+        let w = self.health_window_mut(free);
+        w.check = Some(health::Check::start(
+            t.name.clone(),
+            t.info_hash,
+            &t.trackers,
+            ctx,
+        ));
+        w.source = data.map(HealthSource::File);
+    }
+
+    fn health_window(&mut self, ctx: &egui::Context) {
+        let Some(w) = &mut self.health else { return };
+        let mut open = true;
+        let (mut run_input, mut pick_file, mut refresh, mut add) = (false, false, false, false);
+        let listed = w.check.as_ref().is_some_and(|c| {
+            self.downloads.iter().any(|d| d.torrent.info_hash == c.info_hash)
+                || self.magnets.iter().any(|j| j.magnet.info_hash == c.info_hash)
+        });
+        egui::Window::new("Seedy i leechy")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(540.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if w.free {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut w.input)
+                                .hint_text("Wklej link magnet…")
+                                .desired_width(ui.available_width() - 190.0),
+                        );
+                        if w.check.is_none() && w.input.is_empty() {
+                            r.request_focus();
+                        }
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        pick_file = theme::button(ui, Some(Icon::Files), "Plik…", false)
+                            .on_hover_text("Wybierz plik .torrent (nie zostanie dodany)")
+                            .clicked();
+                        run_input = theme::button(ui, None, "Sprawdź", true).clicked() || enter;
+                    });
+                }
+                if let Some(e) = &w.error {
+                    ui.label(RichText::new(e).size(12.0).color(ERROR));
+                }
+                if let Some(c) = &w.check {
+                    if w.free {
+                        theme::hline(ui);
+                    }
+                    health_report(ui, c);
+                    ui.label(
+                        RichText::new(
+                            "Trackery dzielą ten sam rój, więc u góry jest największa liczba z jednego źródła.",
+                        )
+                        .size(11.5)
+                        .color(LABEL),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if w.source.is_some() && !listed {
+                                add = theme::button(ui, Some(Icon::Download), "Dodaj", true).clicked();
+                            }
+                            if !c.running() {
+                                refresh = theme::button(ui, None, "Odśwież", false).clicked();
+                            }
+                        });
+                    });
+                } else if w.free && w.error.is_none() {
+                    ui.label(
+                        RichText::new(
+                            "Sprawdzisz tu, ile seedów i leechów ma torrent, zanim go dodasz: \
+                             pytamy każdy tracker (scrape HTTP/UDP) i sieć DHT.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+            });
+        if !open {
+            self.health = None;
+            return;
+        }
+        if refresh {
+            if let Some(c) = &mut w.check {
+                let trackers: Vec<String> = c.trackers.iter().map(|(u, _)| u.clone()).collect();
+                *c = health::Check::start(c.name.clone(), c.info_hash, &trackers, self.ctx.clone());
+            }
+        }
+        let link = w.input.trim().to_owned();
+        let mut err = None;
+        if run_input {
+            if link.starts_with("magnet:") {
+                self.check_magnet(&link, true);
+            } else if !link.is_empty() {
+                err = Some("To nie wygląda na link magnet (powinien zaczynać się od magnet:).".to_owned());
+            }
+        }
+        if pick_file {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Torrent", &["torrent"])
+                .pick_file()
+            {
+                match fs::read(&p).map_err(|e| e.to_string()).and_then(|data| {
+                    Torrent::from_bytes(&data)
+                        .map(|t| (t, data))
+                        .map_err(|e| format!("{e:#}"))
+                }) {
+                    Ok((t, data)) => self.check_torrent(&t, Some(data), true),
+                    Err(e) => err = Some(format!("Nie udało się otworzyć {}: {e}", file_name(&p))),
+                }
+            }
+        }
+        if let (Some(e), Some(w)) = (err, &mut self.health) {
+            w.error = Some(e);
+        }
+        if add {
+            match self.health.take().and_then(|w| w.source) {
+                Some(HealthSource::Magnet(link)) => self.add_magnet(&link),
+                Some(HealthSource::File(data)) => self.open_torrent_bytes(data),
+                None => {}
+            }
         }
     }
 
@@ -766,7 +982,7 @@ impl eframe::App for App {
                 })
                 .collect()
         });
-        if self.magnet_input.is_none() {
+        if self.magnet_input.is_none() && self.health.as_ref().is_none_or(|h| !h.free) {
             for t in pasted {
                 self.add_magnet(&t);
             }
@@ -827,6 +1043,17 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.show_settings = !self.show_settings;
+                        }
+                        if theme::icon_button(
+                            ui,
+                            Icon::Pulse,
+                            "Seedy i leechy: sprawdź torrent albo magnet przed dodaniem",
+                            true,
+                            self.health.as_ref().is_some_and(|h| h.free),
+                        )
+                        .clicked()
+                        {
+                            self.open_health();
                         }
                         if theme::button(ui, Some(Icon::Plus), "Dodaj torrent", true)
                             .on_hover_text("Wybierz plik .torrent (albo przeciągnij go do okna)")
@@ -917,6 +1144,10 @@ impl eframe::App for App {
                     self.expanded.insert(h);
                 }
             }
+            Some(Action::Health(i)) => {
+                let t = self.downloads[i].torrent.clone();
+                self.check_torrent(&t, None, false);
+            }
             Some(Action::PickFiles(i)) => {
                 let d = &self.downloads[i];
                 let mut wanted = d.wanted.clone();
@@ -931,6 +1162,7 @@ impl eframe::App for App {
         }
         self.file_picker(&ctx);
         self.magnet_window(&ctx);
+        self.health_window(&ctx);
     }
 }
 
@@ -1371,6 +1603,17 @@ fn download_card(ui: &mut egui::Ui, i: usize, d: &Download, open: bool) -> Optio
                 if theme::icon_button(ui, chevron, tip, true, open).clicked() {
                     action = Some(Action::Toggle(i));
                 }
+                if theme::icon_button(
+                    ui,
+                    Icon::Pulse,
+                    "Seedy i leechy według trackerów i DHT",
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    action = Some(Action::Health(i));
+                }
                 if theme::icon_button(ui, Icon::Folder, "Otwórz folder", true, false).clicked() {
                     open_folder(&d.out_dir.join(t.files[0].path.components().next().unwrap()));
                 }
@@ -1568,6 +1811,174 @@ fn magnet_card(ui: &mut egui::Ui, j: &MagnetJob) {
                     .color(MUTED),
             );
         });
+    });
+}
+
+/// Treść okna „Seedy i leechy”: nazwa, trzy duże liczby, tabela trackerów i wiersz DHT.
+fn health_report(ui: &mut egui::Ui, c: &health::Check) {
+    let sum = c.summary();
+    let running = c.running();
+    ui.add(egui::Label::new(theme::strong(&c.name).size(14.0).color(TEXT)).truncate());
+    ui.add_space(-4.0);
+    ui.label(theme::mono(hex(&c.info_hash), 11.0, LABEL));
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let w = (ui.available_width() - 16.0) / 3.0;
+        stat_tile(ui, w, "Seedy", sum.seeds, DONE, running);
+        stat_tile(ui, w, "Leechy", sum.leechers, ACCENT, running);
+        stat_tile(ui, w, "Pobrań", sum.completed, TEXT2, running);
+    });
+
+    let total = c.trackers.len() + 1;
+    let answered = c
+        .trackers
+        .iter()
+        .filter(|(_, r)| r.lock().unwrap().as_ref().is_some_and(|r| r.is_ok()))
+        .count()
+        + usize::from(c.dht.lock().unwrap().seeds().is_some());
+    ui.horizontal(|ui| {
+        if running {
+            ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+        } else {
+            theme::dot(ui, if answered > 0 { DONE } else { ERROR });
+        }
+        let text = if running {
+            format!("Pytam trackery i DHT… odpowiedziało {answered} z {total}")
+        } else {
+            format!("Gotowe · odpowiedziało {answered} z {total} źródeł")
+        };
+        ui.label(RichText::new(text).size(12.0).color(MUTED));
+    });
+
+    ui.add_space(2.0);
+    theme::section(ui, &format!("Trackery · {}", c.trackers.len()));
+    if c.trackers.is_empty() {
+        ui.label(
+            RichText::new("Brak trackerów — zostaje tylko DHT.")
+                .size(12.0)
+                .color(MUTED),
+        );
+    } else {
+        trackers_table(ui, c);
+    }
+
+    ui.add_space(2.0);
+    theme::section(ui, "DHT");
+    let d = c.dht.lock().unwrap().clone();
+    ui.horizontal(|ui| {
+        if d.running {
+            ui.add(egui::Spinner::new().size(12.0).color(MUTED));
+        } else {
+            theme::dot(ui, if d.nodes > 0 { DONE } else { ERROR });
+        }
+        let mut parts = vec![
+            format!("węzłów: {}", d.nodes),
+            format!("znalezionych peerów: {}", d.peers),
+        ];
+        match (d.seeds(), d.leechers()) {
+            (Some(s), Some(l)) => parts.push(format!("szacunek: ~{s} seedów, ~{l} leechów")),
+            _ if !d.running => parts.push("węzły nie podały liczników (BEP 33)".into()),
+            _ => {}
+        }
+        ui.label(RichText::new(parts.join(" · ")).size(12.0).color(TEXT2))
+            .on_hover_text(
+                "Peery znalezione w DHT to adresy, które ogłosiły ten torrent.\n\
+                 Szacunek seedów i leechów pochodzi z filtrów Blooma (DHT scrape, BEP 33).",
+            );
+    });
+}
+
+fn stat_tile(ui: &mut egui::Ui, width: f32, label: &str, value: Option<u32>, color: Color32, running: bool) {
+    egui::Frame::new()
+        .fill(INPUT)
+        .stroke(Stroke::new(1.0, BORDER_SOFT))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 30.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                theme::section(ui, label);
+                let (text, c) = match value {
+                    Some(v) => (v.to_string(), color),
+                    None if running => ("…".into(), LABEL),
+                    None => ("—".into(), LABEL),
+                };
+                ui.label(theme::mono(text, 26.0, c));
+            });
+        });
+}
+
+fn trackers_table(ui: &mut egui::Ui, c: &health::Check) {
+    use egui_extras::{Column, TableBuilder};
+    const ROW: f32 = 22.0;
+    let row_h = ROW + ui.spacing().item_spacing.y;
+    let height = (c.trackers.len() as f32 * row_h).min(row_h * 8.0);
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    let num = |ui: &mut egui::Ui, v: Option<u32>, col: Color32| {
+        ui.with_layout(right, |ui| {
+            let s = v.map_or("—".to_string(), |v| v.to_string());
+            ui.label(theme::mono(s, 12.0, if v.is_some() { col } else { LABEL }));
+        });
+    };
+    ui.push_id(("health", c.info_hash), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(Column::exact(52.0))
+            .column(Column::exact(52.0))
+            .column(Column::exact(60.0))
+            .min_scrolled_height(height)
+            .max_scroll_height(height)
+            .header(20.0, |mut h| {
+                let head = |ui: &mut egui::Ui, s: &str| {
+                    ui.label(RichText::new(s).size(11.5).color(LABEL));
+                };
+                h.col(|ui| head(ui, "Tracker"));
+                for s in ["Seedy", "Leechy", "Pobrań"] {
+                    h.col(|ui| {
+                        ui.with_layout(right, |ui| head(ui, s));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(ROW, c.trackers.len(), |mut row| {
+                    let (url, res) = &c.trackers[row.index()];
+                    let res = res.lock().unwrap().clone();
+                    let host = url::Url::parse(url)
+                        .ok()
+                        .and_then(|u| {
+                            let h = u.host_str()?.to_owned();
+                            Some(match u.port() {
+                                Some(p) => format!("{}://{h}:{p}", u.scheme()),
+                                None => format!("{}://{h}", u.scheme()),
+                            })
+                        })
+                        .unwrap_or_else(|| url.clone());
+                    row.col(|ui| {
+                        match &res {
+                            None => {
+                                ui.add(egui::Spinner::new().size(10.0).color(MUTED));
+                            }
+                            Some(Ok(_)) => theme::dot(ui, DONE),
+                            Some(Err(_)) => theme::dot(ui, ERROR),
+                        }
+                        ui.add(egui::Label::new(theme::mono(&host, 11.5, TEXT2)).truncate())
+                            .on_hover_text(url);
+                        if let Some(Err(e)) = &res {
+                            ui.add(egui::Label::new(RichText::new(e).size(11.5).color(ERROR)).truncate())
+                                .on_hover_text(e);
+                        }
+                    });
+                    let ok = res.and_then(Result::ok);
+                    row.col(|ui| num(ui, ok.map(|w| w.seeds), DONE));
+                    row.col(|ui| num(ui, ok.map(|w| w.leechers), ACCENT));
+                    row.col(|ui| num(ui, ok.and_then(|w| w.completed), TEXT2));
+                });
+            });
     });
 }
 
