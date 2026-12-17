@@ -1,3 +1,7 @@
+# Wydanie jednym kliknięciem: na GitHubie Releases → „Draft a new release”, wpisz nowy tag
+# (np. 0.4.0 lub v0.4.0) i opublikuj. Workflow ustawi tę wersję w Cargo.toml, zbuduje .exe
+# i dołączy go do wydania. Opis: ten wpisany ręcznie, inaczej sekcja z CHANGELOG.md,
+# inaczej automatyczna lista zmian od GitHuba.
 name: Release
 
 on:
@@ -28,6 +32,23 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Set version from tag
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$RELEASE_TAG' nie wygląda na wersję (np. 0.4.0 lub v0.4.0)"
+            exit 1
+          fi
+          # Pierwsza linia version w [package] w Cargo.toml i wpis pakietu w Cargo.lock.
+          sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
+          awk -v v="$version" '
+            { sub(/\r$/, "") }
+            prev == "name = \"mini-torrent\"" && /^version = / { $0 = "version = \"" v "\"" }
+            { prev = $0; print }
+          ' Cargo.lock > Cargo.lock.new && mv Cargo.lock.new Cargo.lock
+          grep -m1 '^version' Cargo.toml
+          grep -A1 '^name = "mini-torrent"' Cargo.lock
       - run: cargo build --release --locked
 
       - name: Package
@@ -57,23 +78,31 @@ jobs:
       - run: ls -l dist
         shell: bash
       - name: Release notes
+        id: notes
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 1. Opis wpisany ręcznie w istniejącym wydaniu ma pierwszeństwo.
+          # 1. Opis wpisany ręcznie w wydaniu na GitHubie ma pierwszeństwo.
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body > RELEASE_NOTES.md 2>/dev/null || true
           # 2. Sekcja CHANGELOG.md dla tej wersji, 3. sekcja [Unreleased].
           version="${RELEASE_TAG#v}"
           for section in "$version" Unreleased; do
             [ -s RELEASE_NOTES.md ] && break
+            [ -f CHANGELOG.md ] || break
             awk -v v="$section" '/^## \[/{p = index($0, "[" v "]") > 0; next} p' CHANGELOG.md > RELEASE_NOTES.md
           done
-          test -s RELEASE_NOTES.md
-          cat RELEASE_NOTES.md
+          # 4. Inaczej GitHub wygeneruje listę zmian sam.
+          if grep -q '[^[:space:]]' RELEASE_NOTES.md 2>/dev/null; then
+            echo "body_path=RELEASE_NOTES.md" >> "$GITHUB_OUTPUT"
+            cat RELEASE_NOTES.md
+          else
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+            echo "Brak opisu, GitHub wygeneruje listę zmian."
+          fi
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: ${{ env.RELEASE_TAG }}
           files: dist/*
-          body_path: RELEASE_NOTES.md
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}

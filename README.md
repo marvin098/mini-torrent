@@ -109,8 +109,11 @@ cargo test
 ```
 
 CI (GitHub Actions) sprawdza formatowanie, clippy oraz build i testy na Windows.
-Wypchnięcie taga `v*` (np. `v0.2.0`) buduje wersję release dla Windows i publikuje ją
-w zakładce Releases, z opisem z odpowiedniej sekcji `CHANGELOG.md`.
+Nowa wersja: na GitHubie **Releases → Draft a new release**, wpisz nowy tag (np. `0.4.0`)
+i opublikuj. Workflow sam ustawi tę wersję w `Cargo.toml`, zbuduje `.exe` i dołączy go
+do wydania. Opis wydania: ten wpisany ręcznie, inaczej sekcja z `CHANGELOG.md`, inaczej
+automatyczna lista zmian od GitHuba. Najnowszy `.exe` jest zawsze pod adresem
+<https://github.com/marvin098/mini-torrent/releases/latest/download/mini-torrent-windows-x64.exe>.
 
 ## Struktura kodu
 
