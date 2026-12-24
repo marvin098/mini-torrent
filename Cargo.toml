@@ -19,7 +19,7 @@ url = "2"
 eframe = "0.38"
 rfd = "0.18"
 dirs = "7"
-num-bigint = "0.4"
+num-bigint = "0.5"
 egui_extras = { version = "0.38", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
